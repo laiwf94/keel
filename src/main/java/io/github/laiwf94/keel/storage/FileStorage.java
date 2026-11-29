@@ -41,10 +41,12 @@ import java.util.Set;
  *   <li>{@code wal} holds the log as fixed-size segment files; see {@link SegmentedLog}. Appends
  *       are buffered by the OS until {@link #sync()}, which calls fdatasync. Truncating a
  *       conflicting suffix deletes the later segments and cuts the one holding the first entry to
- *       drop. A snapshot that the log agrees with compacts it by deleting the segments wholly at or
- *       below the snapshot index; live entries are never rewritten. Only a snapshot that conflicts
- *       with the log (one installed from the leader that replaces it) writes a new log into {@code
- *       wal.new}, and the two directories are swapped by renames.
+ *       drop. A snapshot that the log agrees with compacts it by dropping the segments wholly at or
+ *       below the snapshot index; live entries are never rewritten, and the files are deleted on a
+ *       thread of the log's own ({@link SegmentReaper}), so {@link #saveSnapshot} does not wait for
+ *       them. Only a snapshot that conflicts with the log (one installed from the leader that
+ *       replaces it) writes a new log into {@code wal.new}; the two directories are swapped by
+ *       renames and the old one is deleted on that thread too.
  * </ul>
  *
  * <p>On startup a record that fails its length or CRC check is a torn final write if it is in the
@@ -66,6 +68,7 @@ public final class FileStorage implements Storage, AutoCloseable {
   private final Path walNew;
   private final Path walOld;
   private final long segmentBytes;
+  private final SegmentReaper.Deleter deleter;
   private final FileChannel lockChannel;
   private final FileLock lock;
   private SegmentedLog log;
@@ -91,7 +94,13 @@ public final class FileStorage implements Storage, AutoCloseable {
    * segments started from now on; existing segments are read whatever their size.
    */
   public FileStorage(Path dir, long segmentBytes) {
+    this(dir, segmentBytes, SegmentReaper.UNLINK);
+  }
+
+  /** Opens the storage directory with {@code deleter} deleting the files compaction drops. */
+  FileStorage(Path dir, long segmentBytes, SegmentReaper.Deleter deleter) {
     this.dir = dir;
+    this.deleter = deleter;
     this.wal = dir.resolve("wal");
     this.walNew = dir.resolve("wal.new");
     this.walOld = dir.resolve("wal.old");
@@ -138,7 +147,7 @@ public final class FileStorage implements Storage, AutoCloseable {
       if (lc != null) {
         lc.close();
       }
-    } catch (IOException ignored) {
+    } catch (IOException | RuntimeException ignored) {
       // Already failing; the original error is the one worth reporting.
     }
   }
@@ -152,7 +161,7 @@ public final class FileStorage implements Storage, AutoCloseable {
     finishRewrite();
     migrateLegacyLog();
     List<Entry> entries = new ArrayList<>();
-    log = SegmentedLog.open(wal, segmentBytes, entries);
+    log = SegmentedLog.open(wal, segmentBytes, deleter, entries);
     tornBytesDropped += log.tornBytesDropped();
 
     // Keep only entries after the snapshot. The first segment may begin with entries the
@@ -218,7 +227,8 @@ public final class FileStorage implements Storage, AutoCloseable {
         tornBytesDropped += ch.size() - end;
       }
       long first = entries.isEmpty() ? 1 : entries.get(0).index();
-      try (SegmentedLog moved = SegmentedLog.create(walNew, segmentBytes, first, entries)) {
+      try (SegmentedLog moved =
+          SegmentedLog.create(walNew, segmentBytes, deleter, first, entries)) {
         fsyncs += moved.fsyncs();
       }
       Files.move(walNew, wal, StandardCopyOption.ATOMIC_MOVE);
@@ -348,10 +358,12 @@ public final class FileStorage implements Storage, AutoCloseable {
   /**
    * Replaces the log with {@code entries}, which start at {@code first}: they are written to a new
    * directory, made durable, and swapped in with two renames, each followed by a directory fsync.
+   * The old directory is handed to the new log's reaper. Closing the old log first waits for its
+   * own reaper, so nothing is still deleting inside {@code wal} when it is renamed.
    */
   private void rewriteLog(long first, List<Entry> entries) throws IOException {
     deleteTree(walNew);
-    SegmentedLog fresh = SegmentedLog.create(walNew, segmentBytes, first, entries);
+    SegmentedLog fresh = SegmentedLog.create(walNew, segmentBytes, deleter, first, entries);
     log.close();
     fsyncs += log.fsyncs();
     log = fresh;
@@ -362,8 +374,17 @@ public final class FileStorage implements Storage, AutoCloseable {
     syncDirectory();
     fsyncs += 2;
     logRewrites++;
-    // Recovery deletes wal.old if a crash leaves it, so this needs no fsync of its own.
-    deleteTree(walOld);
+    // Recovery deletes wal.old if a crash leaves any of it, so the order of these deletions only
+    // matters in that the directory goes last.
+    List<Path> old = new ArrayList<>();
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(walOld)) {
+      for (Path f : files) {
+        old.add(f);
+      }
+    }
+    old.sort(null);
+    old.add(walOld);
+    fresh.discard(old);
   }
 
   /**
@@ -505,9 +526,25 @@ public final class FileStorage implements Storage, AutoCloseable {
     return log.segmentCount();
   }
 
-  /** Number of segment files deleted by compaction since opening, for metrics and tests. */
+  /**
+   * Number of segment files compaction has dropped since opening, for metrics and tests. Their
+   * deletion may still be in progress; see {@link #pendingDeletions()}.
+   */
   public long segmentsCompacted() {
     return segmentsCompacted;
+  }
+
+  /** Files compaction or a log rewrite dropped that are not yet deleted from disk. */
+  public int pendingDeletions() {
+    return log.pendingDeletions();
+  }
+
+  /**
+   * Waits until every file compaction or a log rewrite dropped is deleted from disk. The node never
+   * needs to; benchmarks and tests do.
+   */
+  public void awaitDeletions() throws InterruptedException {
+    log.awaitDeletions();
   }
 
   /** Number of times the log was replaced wholesale since opening, for metrics and tests. */
@@ -530,16 +567,26 @@ public final class FileStorage implements Storage, AutoCloseable {
     return current;
   }
 
+  /**
+   * Closes the storage. It waits for deletions still in progress, so the directory is released only
+   * once nothing writes to it, and reports one that failed after releasing the directory.
+   */
   @Override
   public void close() {
     try {
-      if (current != null) {
-        current.release();
-        current = null;
+      try {
+        if (current != null) {
+          current.release();
+          current = null;
+        }
+        log.close();
+      } finally {
+        try {
+          lock.release();
+        } finally {
+          lockChannel.close();
+        }
       }
-      log.close();
-      lock.release();
-      lockChannel.close();
     } catch (IOException e) {
       throw new StorageException("close failed: " + e.getMessage(), e);
     }

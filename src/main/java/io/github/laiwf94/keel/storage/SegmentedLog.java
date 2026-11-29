@@ -36,11 +36,13 @@ import java.util.zip.CRC32C;
  * last segment, with no valid record after it, is a torn tail and is cut; one anywhere else, or one
  * followed by a valid record, is damage to data the node may have acknowledged, and opening fails.
  *
- * <p>Compaction deletes the segments that hold only entries at or below the snapshot index, from
- * the first one forward, with a directory fsync after each deletion, so a crash leaves a suffix of
- * the segments without a gap. Live data is never rewritten. The first segment left may still begin
- * with compacted entries; they stay on disk until the whole segment is below a later snapshot, and
- * {@link #firstIndex()} reports the first entry after the snapshot, not the first on disk.
+ * <p>Compaction drops the segments that hold only entries at or below the snapshot index from the
+ * in-memory index at once and hands their files to a {@link SegmentReaper}, which deletes them on
+ * its own thread from the first one forward, with a directory fsync after each deletion, so a crash
+ * leaves a suffix of the segments without a gap and the node's thread never waits for an unlink.
+ * Live data is never rewritten. The first segment left may still begin with compacted entries; they
+ * stay on disk until the whole segment is below a later snapshot, and {@link #firstIndex()} reports
+ * the first entry after the snapshot, not the first on disk.
  *
  * <p>Memory is one {@code int} per entry, the byte offset of its record within its segment, which
  * is what truncating a conflicting suffix and reading one entry back need.
@@ -87,6 +89,7 @@ final class SegmentedLog implements AutoCloseable {
   private Path dir;
   private final long segmentBytes;
   private final List<Segment> segments = new ArrayList<>();
+  private final SegmentReaper reaper;
 
   /** Open on the last segment, or null when there is none. */
   private FileChannel active;
@@ -100,20 +103,23 @@ final class SegmentedLog implements AutoCloseable {
   private long fsyncs;
   private long tornBytesDropped;
 
-  private SegmentedLog(Path dir, long segmentBytes) {
+  private SegmentedLog(Path dir, long segmentBytes, SegmentReaper.Deleter deleter) {
     if (segmentBytes < SEGMENT_HEADER + RECORD_HEADER + ENTRY_FIXED || segmentBytes > 1L << 30) {
       throw new IllegalArgumentException("segment size out of range: " + segmentBytes);
     }
     this.dir = dir;
     this.segmentBytes = segmentBytes;
+    this.reaper = new SegmentReaper(deleter);
   }
 
   /**
    * Opens the log in {@code dir}, creating the directory if needed, and adds every entry it holds
    * to {@code out} in order. A torn tail of the last segment is cut.
    */
-  static SegmentedLog open(Path dir, long segmentBytes, List<Entry> out) throws IOException {
-    SegmentedLog log = new SegmentedLog(dir, segmentBytes);
+  static SegmentedLog open(
+      Path dir, long segmentBytes, SegmentReaper.Deleter deleter, List<Entry> out)
+      throws IOException {
+    SegmentedLog log = new SegmentedLog(dir, segmentBytes, deleter);
     try {
       log.recover(out);
       return log;
@@ -127,10 +133,15 @@ final class SegmentedLog implements AutoCloseable {
    * Creates a log in the new directory {@code dir} holding {@code entries}, which start at {@code
    * firstIndex}, and makes it durable.
    */
-  static SegmentedLog create(Path dir, long segmentBytes, long firstIndex, List<Entry> entries)
+  static SegmentedLog create(
+      Path dir,
+      long segmentBytes,
+      SegmentReaper.Deleter deleter,
+      long firstIndex,
+      List<Entry> entries)
       throws IOException {
     Files.createDirectory(dir);
-    SegmentedLog log = new SegmentedLog(dir, segmentBytes);
+    SegmentedLog log = new SegmentedLog(dir, segmentBytes, deleter);
     try {
       log.nextIndex = firstIndex;
       log.append(entries);
@@ -515,17 +526,24 @@ final class SegmentedLog implements AutoCloseable {
 
   /**
    * Drops every entry up to and including {@code index}, which must not be past the last entry.
-   * Segments holding nothing after {@code index} are deleted from the first one forward, each
-   * deletion made durable by a directory fsync before the next, so a crash leaves the segments
-   * after some point and never a gap. Returns the number of segments deleted.
+   * Segments holding nothing after {@code index} leave the index at once and are handed to the
+   * reaper, which deletes them from the first one forward, each deletion made durable by a
+   * directory fsync before the next, so a crash leaves the segments after some point and never a
+   * gap. Returns the number of segments handed over.
+   *
+   * <p>A last segment with no records stays: it holds nothing to compact, and the next append
+   * writes into it, so its name is never handed to the reaper and then created again.
    */
   int compactTo(long index) throws IOException {
     if (index >= nextIndex) {
       throw new IllegalStateException(
           "cannot compact to " + index + " past the last entry " + (nextIndex - 1));
     }
-    int deleted = 0;
-    while (!segments.isEmpty() && segments.get(0).lastIndex() <= index) {
+    reaper.checkFailed();
+    List<Path> dead = new ArrayList<>();
+    while (!segments.isEmpty()
+        && segments.get(0).count > 0
+        && segments.get(0).lastIndex() <= index) {
       Segment s = segments.get(0);
       if (segments.size() == 1 && active != null) {
         // Nothing in it survives, so unsynced records in it need no force.
@@ -533,14 +551,32 @@ final class SegmentedLog implements AutoCloseable {
         active.close();
         active = null;
       }
-      Files.delete(path(s.firstIndex));
-      syncDirectory(dir);
-      fsyncs++;
+      dead.add(path(s.firstIndex));
       segments.remove(0);
-      deleted++;
     }
     floor = Math.max(floor, index + 1);
-    return deleted;
+    reaper.delete(dead);
+    return dead.size();
+  }
+
+  /** Hands files the log no longer needs to the reaper, after everything already handed over. */
+  void discard(List<Path> files) {
+    reaper.delete(files);
+  }
+
+  /** Waits until every compacted segment handed to the reaper is deleted. */
+  void awaitDeletions() throws InterruptedException {
+    reaper.await();
+  }
+
+  /** Segment files handed to the reaper and not yet deleted. */
+  int pendingDeletions() {
+    return reaper.pending();
+  }
+
+  /** Files the reaper has deleted. */
+  long deletedByReaper() {
+    return reaper.deleted();
   }
 
   /** Makes the active segment durable and starts a new one whose first entry is {@code first}. */
@@ -613,8 +649,12 @@ final class SegmentedLog implements AutoCloseable {
     dirty = true;
   }
 
-  /** Forces appended data to disk, if there is any. */
+  /**
+   * Forces appended data to disk, if there is any. Also reports a deletion the reaper failed, so a
+   * volume that cannot delete is noticed on the next write rather than when the disk is full.
+   */
   void sync() throws IOException {
+    reaper.checkFailed();
     if (dirty) {
       active.force(false);
       fsyncs++;
@@ -627,8 +667,9 @@ final class SegmentedLog implements AutoCloseable {
     this.dir = newDir;
   }
 
+  /** Fsyncs made so far, the reaper's directory fsyncs included. */
   long fsyncs() {
-    return fsyncs;
+    return fsyncs + reaper.deleted();
   }
 
   long tornBytesDropped() {
@@ -643,11 +684,19 @@ final class SegmentedLog implements AutoCloseable {
     }
   }
 
+  /**
+   * Closes the active segment and waits for the reaper to finish the deletions handed to it, so
+   * none outlives the log. Reports a deletion that failed.
+   */
   @Override
   public void close() throws IOException {
-    if (active != null) {
-      active.close();
-      active = null;
+    try {
+      if (active != null) {
+        active.close();
+        active = null;
+      }
+    } finally {
+      reaper.close();
     }
   }
 }

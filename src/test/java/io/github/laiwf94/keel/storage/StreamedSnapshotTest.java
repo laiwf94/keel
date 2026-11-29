@@ -71,7 +71,8 @@ class StreamedSnapshotTest {
   }
 
   @Test
-  void aSnapshotIsWrittenToATemporaryFileAndRenamedIntoPlace() throws IOException {
+  void aSnapshotIsWrittenToATemporaryFileAndRenamedIntoPlace()
+      throws IOException, InterruptedException {
     Path dir = tmp.resolve("n");
     byte[] data = random(3_000_000, 1);
     SnapshotMeta meta = new SnapshotMeta(4, 2, CONFIG);
@@ -90,6 +91,8 @@ class StreamedSnapshotTest {
       assertThrows(IllegalStateException.class, () -> sink.finish(meta));
       sink.abort(); // a finished sink is not undone
       s.saveSnapshot(snap, List.of());
+      // The empty log does not end at the snapshot, so it was replaced; wal.old goes behind.
+      s.awaitDeletions();
       assertEquals(List.of("lock", "snapshot", "wal"), files(dir));
       assertEquals(Files.size(dir.resolve("snapshot")), 8 + data.length + metaBytes(meta) + 24);
       // The snapshot is read from the file, in ranges and as a stream.
@@ -125,7 +128,8 @@ class StreamedSnapshotTest {
   }
 
   @Test
-  void aSnapshotFromElsewhereIsCopiedInAndAnEmptyOneWorks() throws IOException {
+  void aSnapshotFromElsewhereIsCopiedInAndAnEmptyOneWorks()
+      throws IOException, InterruptedException {
     Path dir = tmp.resolve("n");
     try (FileStorage s = new FileStorage(dir)) {
       s.load();
@@ -134,6 +138,7 @@ class StreamedSnapshotTest {
       byte[] data = random(70_000, 2);
       s.saveSnapshot(new Snapshot(new SnapshotMeta(2, 1, CONFIG), data), List.of());
       assertArrayEquals(data, readAll(s.currentSnapshot()));
+      s.awaitDeletions();
       assertEquals(List.of("lock", "snapshot", "wal"), files(dir));
     }
   }

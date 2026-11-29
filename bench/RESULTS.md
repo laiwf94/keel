@@ -12,6 +12,35 @@
   - *tail*: the entries after the snapshot and the promotion to voter.
 - **heap MiB** is the most heap in use right after any garbage collection during the case. That is an upper bound on the live data a smaller heap would have to hold.
 
+### 2026-11-29, segments deleted off the node's thread
+
+Same machine, JDK and heap as the run below. The code is commit 356ce9e plus the change that hands covered segments to a thread of their own (`storage/SegmentReaper.java`). The compaction table has new columns:
+
+- *pause ms* is still how long `saveSnapshot` blocks the node's thread. It now covers the snapshot file's rename and directory fsync and handing the covered segments over, and no deletion.
+- *deleting s* runs from the start of `saveSnapshot` until the last covered segment is deleted.
+- While the deletions run, the benchmark goes on appending and syncing batches of 1 MiB, as a busy leader would. *batches* counts them, and *batch mean/max ms* is how long one append and fsync took. *batch max ms* is the longest batch while the log was first written, with no deletion running, for comparison.
+
+```
+compaction
+log         entries  segments write MB/s batch max ms   deleted  pause ms deleting s  batches  batch mean/max ms rewrites   heap MiB
+1 GiB       1048576        17        202         32.4        16       7.7       0.76       29          25.9/50.1        0        6.5
+4 GiB       4194304        66        200         72.8        65       3.6       3.07      142         21.5/103.4        0       23.5
+16 GiB     16777216       264        171        126.0       263       3.0      13.93      531         26.2/133.3        0      103.0
+
+catch-up (snapshot chunks of 1 MiB, 1000 entries of 1024 bytes after the snapshot)
+state     snapshot ms  transfer s transfer MB/s  restore s  tail ms   total s   chunks   wire MiB  match   heap MiB
+1 GiB            2082        3.70          277       0.71     28.4      4.44     1025       1025    yes       48.3
+4 GiB            5585       27.07          151       2.46     20.0     29.55     4097       4098    yes       42.2
+16 GiB          40590      175.53           93      32.25     18.1    207.80    16385      16387    yes       40.2
+```
+
+What the numbers say:
+
+- **The compaction pause no longer grows with the log.** It was 509 ms, 2,222 ms and 9,289 ms for 1, 4 and 16 GiB. It is now 7.7 ms, 3.6 ms and 3.0 ms, all well inside the 250 ms election timeout. The 1 GiB row includes the first start of the deleting thread.
+- **The deletions take as long as before, behind the node.** 0.76 s, 3.1 s and 13.9 s, or 47 to 53 ms per segment. That is slower than the 32 to 35 ms the node's thread used to spend, because the node's own writes and fsyncs now share the disk with the unlinks.
+- **The deletions do slow the node's own fsyncs.** A 1 MiB batch took about 5 ms on average while the log was written (1 MiB at 171 to 202 MB/s). While segments were being deleted it took 21 to 26 ms on average, with a longest batch of 50, 103 and 133 ms. On ext4 an unlink of a large file and an fsync both wait on the journal. Those longest batches are close to the longest batches seen with no deletion running (32, 73 and 126 ms, at segment rolls) and stay under the election timeout. Throughput drops for as long as the deletions run, and leadership is kept.
+- **Catch-up is slower in this run, and not because of this change.** The catch-up case compacts only the leader's 1,000-entry tail, a single segment. Its time is the snapshot written, sent and read back, which nothing here touched. The disk was slower throughout this run: the log was written at 171 to 202 MB/s against 240 to 266 MB/s the day before, and the 16 GiB snapshot went over at 93 MB/s against 376 MB/s. The 1 GiB row, which fits in the page cache, is about 30% slower than the day before. Every new server still ended in its leader's state with a live heap of 50 MiB or less.
+
 ### 2026-11-28, Linux x86_64, 4 vCPUs, 15 GiB RAM
 
 The machine is a 4-vCPU Xeon VM at 2.10 GHz with 15 GiB of RAM, on kernel 6.18. The disk is a virtio block device with ext4 mounted with `discard`. The JDK is OpenJDK 21.0.13 with G1 and `-Xmx256m`. The code is commit 23f8d82 plus the benchmark itself.
@@ -35,7 +64,7 @@ What the numbers say:
 - **Compaction rewrites nothing, but its pause still grows with the log.** No run rewrote the log. The pause is 32 to 35 ms for each segment deleted: 0.5 s for 1 GiB, 2.2 s for 4 GiB and 9.3 s for 16 GiB.
   - Almost all of that time is the unlink. On this volume, unlinking a 64 MiB file takes about 30 ms, and the directory fsync after it takes 0.3 ms. A Python loop that does only those two calls gives the same split.
   - With the default election timeout of 10 ticks of 25 ms, each of these pauses is long enough for followers to start an election.
-  - So the segmented log removed the rewrite, but not the pause. Deleting covered segments has to move off the node's thread. That is the next task in #25.
+  - So the segmented log removed the rewrite, but not the pause. Deleting covered segments has to move off the node's thread. That is the next task in #25, and the 2026-11-29 run above measures it.
 - **The leader's own snapshot is the larger pause.** Serializing the state into the snapshot file blocks the node thread for about 0.95 s per GiB: 1.4 s, 4.4 s and 15.3 s. `KvMachine` snapshots on the same thread, so a large in-memory data set pauses its leader the same way. Week 9 replaces it with a disk-backed state machine whose snapshots come from its data files.
 - **Catch-up is bounded by disk speed, not by memory.**
   - A new server catches up at 360 to 470 MB/s of snapshot: 3.4 s for 1 GiB, 10.8 s for 4 GiB and 57 s for 16 GiB.

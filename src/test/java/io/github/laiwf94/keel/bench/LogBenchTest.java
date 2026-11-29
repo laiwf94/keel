@@ -39,11 +39,19 @@ class LogBenchTest {
     assertTrue(c.segmentsAfter() >= 1 && c.segmentsAfter() <= 2, c.toString());
     assertEquals(c.segmentsBefore(), c.segmentsDeleted() + c.segmentsAfter(), c.toString());
     assertEquals(0, c.logRewrites());
-    // One directory fsync after the snapshot's rename, then one after each deletion.
-    assertEquals(c.segmentsDeleted() + 1, c.pauseFsyncs(), c.toString());
-    assertTrue(c.pauseNanos() > 0 && c.writeNanos() > 0);
+    assertTrue(c.pauseNanos() > 0 && c.writeNanos() > 0 && c.writeBatchMaxNanos() > 0);
+    // The deletions end after the snapshot is saved, and the batches written meanwhile are timed.
+    assertTrue(c.deleteNanos() >= c.pauseNanos(), c.toString());
+    assertTrue(c.batchesDuringDelete() >= 0, c.toString());
+    assertTrue(c.batchMaxNanosDuringDelete() >= c.batchMeanNanosDuringDelete(), c.toString());
+    assertEquals(c.batchesDuringDelete() == 0, c.batchMaxNanosDuringDelete() == 0, c.toString());
     assertTrue(c.peakHeapBytes() > 0);
-    assertEquals(c.segmentsAfter(), files(dir.resolve("wal")).size());
+    // Every covered segment is gone: the first file left starts within the last segment's worth
+    // of entries before the snapshot, and the rest are the kept ones and any written since.
+    List<String> wal = files(dir.resolve("wal"));
+    assertTrue(
+        Long.parseLong(wal.get(0).substring(0, 20)) > c.entries() - 100 - 1024, wal::toString);
+    assertTrue(wal.size() >= c.segmentsAfter(), wal::toString);
   }
 
   @Test
@@ -54,7 +62,11 @@ class LogBenchTest {
     assertEquals(c.segmentsBefore(), c.segmentsDeleted());
     assertEquals(0, c.segmentsAfter());
     assertEquals(0, c.logRewrites());
-    assertEquals(List.of(), files(dir.resolve("wal")));
+    // Only segments started after the snapshot are left, by batches written while deleting.
+    for (String f : files(dir.resolve("wal"))) {
+      assertTrue(Long.parseLong(f.substring(0, 20)) > c.entries(), f);
+    }
+    assertEquals(c.batchesDuringDelete() == 0, files(dir.resolve("wal")).isEmpty());
   }
 
   @Test

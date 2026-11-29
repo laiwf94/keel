@@ -548,7 +548,8 @@ class FileStorageTest {
   }
 
   @Test
-  void snapshotsDeleteWholeSegmentsWithoutRewritingTheRest() throws IOException {
+  void snapshotsDeleteWholeSegmentsWithoutRewritingTheRest()
+      throws IOException, InterruptedException {
     Path dir = tmp.resolve("n");
     Snapshot snap = new Snapshot(new SnapshotMeta(15, 1, CONFIG), new byte[] {4});
     try (FileStorage s = new FileStorage(dir, SMALL)) {
@@ -565,7 +566,10 @@ class FileStorageTest {
       assertEquals(3, s.segmentCount());
       assertEquals(7, s.segmentsCompacted());
       assertEquals(0, s.logRewrites());
-      // The snapshot file and its directory, then a directory fsync per deleted segment.
+      // The snapshot file and its directory, then a directory fsync per deleted segment, which
+      // the reaper makes after saveSnapshot returns.
+      s.awaitDeletions();
+      assertEquals(0, s.pendingDeletions());
       assertEquals(before + 2 + 7, s.fsyncs());
       assertEquals(key, fileKey(kept));
       assertArrayEquals(bytes, Files.readAllBytes(kept));
@@ -601,7 +605,7 @@ class FileStorageTest {
   }
 
   @Test
-  void aSnapshotOfTheWholeLogDeletesEverySegment() throws IOException {
+  void aSnapshotOfTheWholeLogDeletesEverySegment() throws IOException, InterruptedException {
     Path dir = tmp.resolve("n");
     try (FileStorage s = new FileStorage(dir, SMALL)) {
       s.load();
@@ -613,6 +617,7 @@ class FileStorageTest {
       assertEquals(0, s.segmentCount());
       assertEquals(5, s.segmentsCompacted());
       assertEquals(0, s.logRewrites());
+      s.awaitDeletions();
       assertTrue(segments(dir).isEmpty());
       assertThrows(IllegalStateException.class, () -> s.append(entries(12, 12, 1)));
       s.append(entries(11, 13, 2));

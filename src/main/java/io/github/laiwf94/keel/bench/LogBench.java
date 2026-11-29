@@ -46,8 +46,10 @@ import javax.management.openmbean.CompositeData;
  * <ul>
  *   <li><b>Compaction pause.</b> A log of a given size is written in synced batches, then a
  *       snapshot covering all but its last entries is installed. The pause is how long {@link
- *       FileStorage#saveSnapshot} blocks the node's thread: the snapshot file's rename and the
- *       deletion of every segment the snapshot covers, each followed by a directory fsync.
+ *       FileStorage#saveSnapshot} blocks the node's thread: the snapshot file's rename and its
+ *       directory fsync, and handing the covered segments to the thread that deletes them. While
+ *       that thread works, the node keeps appending and syncing batches, and each batch is timed,
+ *       so a deletion that still slows the node's own writes shows up.
  *   <li><b>Catch-up.</b> A leader whose state is a given size snapshots it, then a new server
  *       joins. The time runs from the configuration change until the new server is a voter and has
  *       applied everything the leader has: the chunked InstallSnapshot transfer into a file, the
@@ -68,8 +70,12 @@ public final class LogBench {
       long segmentsDeleted,
       int segmentsAfter,
       long writeNanos,
+      long writeBatchMaxNanos,
       long pauseNanos,
-      long pauseFsyncs,
+      long deleteNanos,
+      int batchesDuringDelete,
+      long batchMeanNanosDuringDelete,
+      long batchMaxNanosDuringDelete,
       long logRewrites,
       long peakHeapBytes) {}
 
@@ -132,7 +138,7 @@ public final class LogBench {
   /**
    * Writes at least {@code logBytes} of log in entries of {@code entryBytes}, syncing every {@code
    * batchBytes}, then installs a snapshot at the entry {@code keep} entries before the end and
-   * times it.
+   * times it. Batches go on being appended and synced until the covered segments are deleted.
    */
   public static Compaction compaction(
       Path dir, long logBytes, int entryBytes, int batchBytes, long segmentBytes, int keep) {
@@ -145,6 +151,7 @@ public final class LogBench {
       s.load();
       long next = 1;
       long written = 0;
+      long writeBatchMax = 0;
       long start = System.nanoTime();
       while (written < logBytes) {
         List<Entry> batch = new ArrayList<>(perBatch);
@@ -158,8 +165,10 @@ public final class LogBench {
             kept.add(e);
           }
         }
+        long b0 = System.nanoTime();
         s.append(batch);
         s.sync();
+        writeBatchMax = Math.max(writeBatchMax, System.nanoTime() - b0);
         written += (long) perBatch * entryBytes;
       }
       long writeNanos = System.nanoTime() - start;
@@ -173,21 +182,47 @@ public final class LogBench {
       sink.write(payload, 0, payload.length);
       Snapshot snap =
           sink.finish(new SnapshotMeta(index, TERM, new Configuration(List.of(member("n1")))));
-      long fsyncs = s.fsyncs();
       long t0 = System.nanoTime();
       s.saveSnapshot(snap, List.copyOf(kept));
       long pause = System.nanoTime() - t0;
+      int after = s.segmentCount();
+      // The node goes on writing while the covered segments are deleted behind it.
+      int batches = 0;
+      long batchTotal = 0;
+      long batchMax = 0;
+      while (s.pendingDeletions() > 0) {
+        List<Entry> batch = new ArrayList<>(perBatch);
+        for (int i = 0; i < perBatch; i++) {
+          batch.add(new Entry(next++, TERM, EntryType.COMMAND, payload));
+        }
+        long b0 = System.nanoTime();
+        s.append(batch);
+        s.sync();
+        long took = System.nanoTime() - b0;
+        batches++;
+        batchTotal += took;
+        batchMax = Math.max(batchMax, took);
+      }
+      s.awaitDeletions();
+      long deleteNanos = System.nanoTime() - t0;
       return new Compaction(
           onDisk,
           last,
           before,
           s.segmentsCompacted(),
-          s.segmentCount(),
+          after,
           writeNanos,
+          writeBatchMax,
           pause,
-          s.fsyncs() - fsyncs,
+          deleteNanos,
+          batches,
+          batches == 0 ? 0 : batchTotal / batches,
+          batchMax,
           s.logRewrites(),
           Math.max(heap, peakHeap()));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("interrupted waiting for deletions", e);
     }
   }
 
@@ -491,14 +526,17 @@ public final class LogBench {
     out.println("compaction");
     out.printf(
         Locale.ROOT,
-        "%-8s %10s %9s %10s %9s %9s %8s %8s %10s%n",
+        "%-8s %10s %9s %10s %12s %9s %9s %10s %8s %18s %8s %10s%n",
         "log",
         "entries",
         "segments",
         "write MB/s",
+        "batch max ms",
         "deleted",
         "pause ms",
-        "fsyncs",
+        "deleting s",
+        "batches",
+        "batch mean/max ms",
         "rewrites",
         "heap MiB");
     List<CatchUp> catchUps = new ArrayList<>();
@@ -510,14 +548,21 @@ public final class LogBench {
         delete(dir);
         out.printf(
             Locale.ROOT,
-            "%-8s %10d %9d %10.0f %9d %9.1f %8d %8d %10.1f%n",
+            "%-8s %10d %9d %10.0f %12.1f %9d %9.1f %10.2f %8d %18s %8d %10.1f%n",
             size(size),
             c.entries(),
             c.segmentsBefore(),
             mibPerSecond(c.logBytes(), c.writeNanos()),
+            ms(c.writeBatchMaxNanos()),
             c.segmentsDeleted(),
             ms(c.pauseNanos()),
-            c.pauseFsyncs(),
+            c.deleteNanos() / 1e9,
+            c.batchesDuringDelete(),
+            String.format(
+                Locale.ROOT,
+                "%.1f/%.1f",
+                ms(c.batchMeanNanosDuringDelete()),
+                ms(c.batchMaxNanosDuringDelete())),
             c.logRewrites(),
             mib(c.peakHeapBytes()));
         out.flush();
