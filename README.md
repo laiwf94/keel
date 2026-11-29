@@ -171,7 +171,7 @@ A write is acknowledged only after it is on disk on the leader and on at least o
 
 ## What it does not do
 
-All data lives in memory and is snapshotted to disk, so the data set is bounded by the heap. Snapshots are streamed to and from disk and sent in chunks, so they need no memory beyond a few MiB of buffers and have no size limit of their own. Writing a snapshot still blocks the node for about a second per GiB of state. Covered log segments are deleted on a thread of their own, so compacting the log pauses the node for a few milliseconds at any log size, though writes are slower while the deletions run (bench/RESULTS.md). Only the leader serves linearizable and lease reads. Each session allows one outstanding request. Peer traffic is authenticated with HMAC-SHA256 but not encrypted, so run it on a private network. Lease reads assume clock rates differ by less than 25% between nodes; ReadIndex, the default, assumes nothing about clocks. Every founding node must start with the same member list, and a node that loses its disk must rejoin under a new id.
+All data lives in memory and is snapshotted to disk, so the data set is bounded by the heap. Snapshots are streamed to and from disk and sent in chunks, so they need no memory beyond a few MiB of buffers and have no size limit of their own. A test wipes a follower under load and replaces it with a server that catches up from a 4 GiB snapshot, with all three nodes in one 256 MiB heap. Writing a snapshot still blocks the node for about a second per GiB of state. Covered log segments are deleted on a thread of their own, so compacting the log pauses the node for a few milliseconds at any log size, though writes are slower while the deletions run (bench/RESULTS.md). Only the leader serves linearizable and lease reads. Each session allows one outstanding request. Peer traffic is authenticated with HMAC-SHA256 but not encrypted, so run it on a private network. Lease reads assume clock rates differ by less than 25% between nodes; ReadIndex, the default, assumes nothing about clocks. Every founding node must start with the same member list, and a node that loses its disk must rejoin under a new id.
 
 docs/DESIGN.md explains the design, the reasons behind it, the failure modes and the trade-offs in detail.
 
@@ -186,6 +186,7 @@ docs/DESIGN.md explains the design, the reasons behind it, the failure modes and
 bench/run.sh local                                  # benchmark three local JVMs
 ./gradlew linearizabilityBenchmark                  # time the linearizability checker
 ./gradlew logBenchmark                              # compaction pause and catch-up, 1 to 16 GiB
+./gradlew largeTest                                 # a wiped follower's replacement catches up from 4 GiB
 scripts/verify-commits.sh                           # run the gate on every commit
 ```
 

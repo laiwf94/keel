@@ -55,6 +55,23 @@ jobs:
       - name: Simulate 10,000 seeds
         run: ./gradlew test --tests '*SimulationTest*' -Dkeel.sim.seeds=10000
 
+  large:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      # A follower wiped under load is replaced by a server that catches up from a 4 GiB snapshot,
+      # with all three nodes in a JVM with a 256 MiB heap. It writes about 8 GiB to disk.
+      - name: Disk space
+        run: df -h "$RUNNER_TEMP" /tmp
+      - name: Catch up from a 4 GiB snapshot with a 256 MiB heap
+        run: ./gradlew largeTest
+
   audit:
     runs-on: ubuntu-latest
     steps:

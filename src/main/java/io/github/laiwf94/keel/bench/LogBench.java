@@ -1,6 +1,5 @@
 package io.github.laiwf94.keel.bench;
 
-import com.sun.management.GarbageCollectionNotificationInfo;
 import io.github.laiwf94.keel.net.MessageCodec;
 import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Entry;
@@ -17,27 +16,16 @@ import io.github.laiwf94.keel.storage.FileStorage;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
-import java.lang.management.GarbageCollectorMXBean;
-import java.lang.management.ManagementFactory;
-import java.lang.management.MemoryPoolMXBean;
-import java.lang.management.MemoryType;
-import java.lang.management.MemoryUsage;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
-import javax.management.NotificationEmitter;
-import javax.management.NotificationListener;
-import javax.management.openmbean.CompositeData;
 
 /**
  * Measures the two costs a large log used to make expensive, on {@link FileStorage} in a real
@@ -146,7 +134,7 @@ public final class LogBench {
     new Random(1).nextBytes(payload);
     int perBatch = batchBytes / entryBytes;
     ArrayDeque<Entry> kept = new ArrayDeque<>(keep + 1);
-    resetPeakHeap();
+    HeapPeak.reset();
     try (FileStorage s = new FileStorage(dir, segmentBytes)) {
       s.load();
       long next = 1;
@@ -177,7 +165,7 @@ public final class LogBench {
       long onDisk = sizeOf(dir.resolve("wal"));
       int before = s.segmentCount();
       // Measured before compaction too, while the index of every segment is still in memory.
-      long heap = peakHeap();
+      long heap = HeapPeak.peak();
       SnapshotSink sink = s.beginSnapshot();
       sink.write(payload, 0, payload.length);
       Snapshot snap =
@@ -219,7 +207,7 @@ public final class LogBench {
           batches == 0 ? 0 : batchTotal / batches,
           batchMax,
           s.logRewrites(),
-          Math.max(heap, peakHeap()));
+          Math.max(heap, HeapPeak.peak()));
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("interrupted waiting for deletions", e);
@@ -240,7 +228,7 @@ public final class LogBench {
     long snapshotEvery = tail + 10L;
     byte[] command = new byte[entryBytes];
     new Random(2).nextBytes(command);
-    resetPeakHeap();
+    HeapPeak.reset();
     FillerMachine m1 = new FillerMachine(stateBytes);
     FillerMachine m2 = new FillerMachine(stateBytes);
     try (FileStorage s1 = new FileStorage(dir.resolve("n1"));
@@ -336,65 +324,10 @@ public final class LogBench {
           counts[0],
           counts[1],
           m1.sameStateAs(m2),
-          peakHeap());
+          HeapPeak.peak());
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
-  }
-
-  /**
-   * The most heap in use right after any collection since the last {@link #resetPeakHeap}: an upper
-   * bound on the live data, which is what a smaller heap would have to hold. A peak of heap use
-   * without a collection mostly measures how much garbage the young generation is sized for.
-   */
-  private static final AtomicLong PEAK_AFTER_GC = new AtomicLong();
-
-  private static final Set<String> HEAP_POOLS = new HashSet<>();
-
-  static {
-    for (MemoryPoolMXBean p : ManagementFactory.getMemoryPoolMXBeans()) {
-      if (p.getType() == MemoryType.HEAP) {
-        HEAP_POOLS.add(p.getName());
-      }
-    }
-    NotificationListener listener =
-        (n, handback) -> {
-          if (!n.getType()
-              .equals(GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION)) {
-            return;
-          }
-          GarbageCollectionNotificationInfo info =
-              GarbageCollectionNotificationInfo.from((CompositeData) n.getUserData());
-          long used = 0;
-          for (Map.Entry<String, MemoryUsage> e :
-              info.getGcInfo().getMemoryUsageAfterGc().entrySet()) {
-            if (HEAP_POOLS.contains(e.getKey())) {
-              used += e.getValue().getUsed();
-            }
-          }
-          PEAK_AFTER_GC.accumulateAndGet(used, Math::max);
-        };
-    for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
-      if (gc instanceof NotificationEmitter emitter) {
-        emitter.addNotificationListener(listener, null, null);
-      }
-    }
-  }
-
-  private static void resetPeakHeap() {
-    System.gc();
-    PEAK_AFTER_GC.set(0);
-  }
-
-  /** Collects once more, so the result includes what is live at the end, and reads the peak. */
-  private static long peakHeap() {
-    System.gc();
-    // Notifications arrive on a JMX thread shortly after the collection.
-    long deadline = System.nanoTime() + 1_000_000_000L;
-    while (PEAK_AFTER_GC.get() == 0 && System.nanoTime() < deadline) {
-      Thread.onSpinWait();
-    }
-    return PEAK_AFTER_GC.get();
   }
 
   static long sizeOf(Path dir) {

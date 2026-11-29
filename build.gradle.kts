@@ -54,7 +54,10 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        // Tests that need gigabytes of disk; see largeTest.
+        excludeTags("large")
+    }
     maxHeapSize = "1g"
     // Simulation seeds: -Dkeel.sim.seeds=N runs N seeds per simulation test, -Dkeel.sim.seed=S
     // replays one, -Dkeel.sim.faults and -Dkeel.sim.steps replay it with only those faults and
@@ -68,6 +71,24 @@ tasks.test {
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
     finalizedBy(tasks.jacocoTestReport)
+}
+
+// Tests tagged "large": a follower wiped under load catches up from a 4 GiB snapshot in a JVM with
+// a 256 MiB heap. They write about 8 GiB to the temporary directory, so they run in a CI job of
+// their own instead of with check.
+tasks.register<Test>("largeTest") {
+    description = "Runs the tests that need gigabytes of disk."
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform {
+        includeTags("large")
+    }
+    testLogging {
+        events("passed", "failed")
+        showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }
 
 // Times the linearizability checker against the search it replaced; see LinearizabilityBenchmark.
