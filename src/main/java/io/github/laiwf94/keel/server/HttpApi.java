@@ -3,9 +3,11 @@ package io.github.laiwf94.keel.server;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsServer;
 import io.github.laiwf94.keel.kv.Command;
 import io.github.laiwf94.keel.kv.KvMachine;
 import io.github.laiwf94.keel.kv.Result;
+import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Json;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
@@ -39,7 +41,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
- * The client HTTP API, served by the JDK's built-in server on virtual threads.
+ * The client HTTP API, served by the JDK's built-in server on virtual threads, over HTTPS (TLS 1.3)
+ * when the node has a certificate and over plain HTTP otherwise.
  *
  * <pre>
  * GET    /v1/kv/{key}[?consistency=linearizable|lease|stale]
@@ -77,14 +80,26 @@ public final class HttpApi implements AutoCloseable {
   private final Log log;
   private final Options opts;
   private final HttpServer server;
+  private final String scheme;
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final byte[] clientTokenHash;
   private final byte[] adminTokenHash;
   private final Metrics.Counter requests;
   private final Metrics.Counter errors;
 
+  /**
+   * Serves plain HTTP when {@code tls} is empty. With {@code tls}, the API is served over HTTPS
+   * with that certificate, and redirects to the leader use {@code https://}; every node of a
+   * cluster must then serve HTTPS.
+   */
   public HttpApi(
-      InetSocketAddress bind, NodeLoop loop, KvMachine kv, Metrics metrics, Log log, Options opts)
+      InetSocketAddress bind,
+      Optional<Tls> tls,
+      NodeLoop loop,
+      KvMachine kv,
+      Metrics metrics,
+      Log log,
+      Options opts)
       throws IOException {
     this.loop = loop;
     this.kv = kv;
@@ -95,7 +110,15 @@ public final class HttpApi implements AutoCloseable {
     this.adminTokenHash = opts.adminToken().map(HttpApi::sha256).orElse(null);
     this.requests = metrics.counter("keel_http_requests_total", "HTTP requests handled.");
     this.errors = metrics.counter("keel_http_errors_total", "HTTP responses with status 5xx.");
-    this.server = HttpServer.create(bind, 1024);
+    if (tls.isPresent()) {
+      HttpsServer https = HttpsServer.create(bind, 1024);
+      https.setHttpsConfigurator(tls.get().httpsConfigurator());
+      this.server = https;
+      this.scheme = "https";
+    } else {
+      this.server = HttpServer.create(bind, 1024);
+      this.scheme = "http";
+    }
     server.setExecutor(executor);
     server.createContext("/", this::handle);
   }
@@ -106,6 +129,11 @@ public final class HttpApi implements AutoCloseable {
 
   public int port() {
     return server.getAddress().getPort();
+  }
+
+  /** {@code https} or {@code http}. */
+  public String scheme() {
+    return scheme;
   }
 
   /** A response ready to send. */
@@ -621,7 +649,7 @@ public final class HttpApi implements AutoCloseable {
     if (m.isEmpty()) {
       return Response.error(503, "no leader is known yet").with("Retry-After", "1");
     }
-    String target = "http://" + m.get().clientAddress() + ex.getRequestURI().getRawPath();
+    String target = scheme + "://" + m.get().clientAddress() + ex.getRequestURI().getRawPath();
     if (ex.getRequestURI().getRawQuery() != null) {
       target += "?" + ex.getRequestURI().getRawQuery();
     }

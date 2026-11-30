@@ -82,6 +82,15 @@ public final class TestPki {
    * -10d}; null for now) and lasts {@code days}.
    */
   public Tls.Files issue(String name, String startDate, int days) throws IOException {
+    return issue(name, startDate, days, "ip:127.0.0.1,dns:localhost");
+  }
+
+  /** A node certificate valid from now for 30 days that names only the hosts in {@code san}. */
+  public Tls.Files issueFor(String name, String san) throws IOException {
+    return issue(name, null, 30, san);
+  }
+
+  private Tls.Files issue(String name, String startDate, int days, String san) throws IOException {
     keytool(
         "-genkeypair",
         "-alias",
@@ -118,7 +127,7 @@ public final class TestPki {
             "-ext",
             "eku=serverAuth,clientAuth",
             "-ext",
-            "san=ip:127.0.0.1,dns:localhost"));
+            "san=" + san));
     if (startDate != null) {
       gen.add("-startdate");
       gen.add(startDate);

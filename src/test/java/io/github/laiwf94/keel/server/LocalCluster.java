@@ -42,6 +42,9 @@ final class LocalCluster implements AutoCloseable {
   /** Per node: the certificate files for mutual TLS between peers; plain TCP for nodes not here. */
   final Map<String, Tls.Files> peerTls = new java.util.HashMap<>();
 
+  /** Per node: the certificate files the client API serves HTTPS with; plain HTTP otherwise. */
+  final Map<String, Tls.Files> httpTls = new java.util.HashMap<>();
+
   LocalCluster(Path root, int n) throws IOException {
     this(root, n, false);
   }
@@ -102,6 +105,7 @@ final class LocalCluster implements AutoCloseable {
         "test",
         SECRET,
         Optional.ofNullable(peerTls.get(id)),
+        Optional.ofNullable(httpTls.get(id)),
         clientToken,
         adminToken,
         RaftOptions.DEFAULTS,
@@ -157,7 +161,7 @@ final class LocalCluster implements AutoCloseable {
   }
 
   String url(String id) {
-    return "http://127.0.0.1:" + ports.get(id)[1];
+    return (httpTls.containsKey(id) ? "https" : "http") + "://127.0.0.1:" + ports.get(id)[1];
   }
 
   KeelServer awaitLeader() throws InterruptedException {

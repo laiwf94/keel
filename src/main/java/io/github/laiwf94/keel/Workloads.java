@@ -146,7 +146,8 @@ final class Workloads {
   }
 
   /** Runs the benchmark workloads one after another and prints a table. */
-  static int bench(Main.Args a, PrintStream out) throws Main.UsageException, InterruptedException {
+  static int bench(Main.Args a, PrintStream out)
+      throws Main.UsageException, IOException, InterruptedException {
     List<Bench.Workload> workloads = new ArrayList<>();
     for (String w : a.get("workloads", "write,read-linearizable,read-lease").split(",", -1)) {
       try {

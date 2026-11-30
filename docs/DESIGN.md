@@ -18,7 +18,7 @@ The code is split so that the hard part, the Raft algorithm, can be tested witho
 
 The simulator calls `Replica` directly from one thread with a virtual clock. The server wraps it in `NodeLoop`, a single platform thread that owns the replica. HTTP handlers and the peer transport never touch Raft state; they put tasks on the loop's bounded queue and wait on futures. Because one thread owns everything, there are no locks around Raft state, and a burst of requests that arrive together costs one fsync and one AppendEntries message per follower.
 
-Around the loop sit `FileStorage` (the disk format, with the log in `SegmentedLog`), `PeerTransport` (authenticated TCP between nodes), `HttpApi` (the client API on the JDK HTTP server and virtual threads), and `KvMachine` (the key-value state machine with client sessions).
+Around the loop sit `FileStorage` (the disk format, with the log in `SegmentedLog`), `PeerTransport` (authenticated TCP between nodes), `HttpApi` (the client API on the JDK HTTP or HTTPS server and virtual threads), and `KvMachine` (the key-value state machine with client sessions).
 
 ## Choosing a leader
 
@@ -143,6 +143,8 @@ Sending never blocks the event loop. Each peer has a bounded queue drained by it
 
 The HTTP API runs on the JDK's built-in server with a virtual thread per request. Values are raw bytes in the body; versions are log indexes and appear as ETags, so compare-and-set is `If-Match` and create-only is `If-None-Match: *`. A follower answers with a redirect to the leader's advertised address, or 503 with `Retry-After` while there is no leader. A write whose outcome is unknown, because leadership changed or the request timed out, gets 503 or 504 and says so in the body.
 
+A node started with `--tls-cert`, `--tls-key` and `--tls-ca` serves the client API over HTTPS instead, through the JDK's `HttpsServer` with the same certificate and key it presents to peers, TLS 1.3 only. Clients are not asked for a certificate; they authenticate with the bearer tokens inside the session. Redirects to the leader then use `https://`, so every node of a cluster must serve the same scheme. Unlike peers, clients check host names, so a node's certificate must name the host or IP address in its advertised client address. The Java client always verifies the server's chain and host name. Given a CA (`Tls.trusting(caFile)`, or `--tls-ca` on the command line), it trusts only that CA and ignores the JDK's default trust store, so a certificate from any public CA is refused. It speaks only TLS 1.3, rejects a mix of `http://` and `https://` endpoints, and refuses to follow a redirect that changes the scheme, since following https to http would send the token and the data in the clear. A failed handshake is reported like any other connection failure: nothing was sent, and the client tries the next endpoint until it gives up.
+
 Every input is checked before anything is proposed. Keys are strictly percent-decoded, must be valid UTF-8 without control characters, and are limited to 1 KiB. Values are limited to 1 MiB, and that is checked against `Content-Length` before the body is read. Bearer tokens are compared as SHA-256 hashes with a constant-time comparison. Membership changes and leadership transfer need a separate admin token and are disabled when none is configured.
 
 ## How it is checked
@@ -224,7 +226,7 @@ Only the leader serves linearizable and lease reads. Followers serve only stale 
 
 Each session allows one outstanding request. Concurrent writers need one session each.
 
-Client traffic is not encrypted yet, and peer traffic is encrypted only when TLS is configured. Without it, run keel on a private network.
+Peer and client traffic is encrypted only when TLS is configured. Without it, run keel on a private network.
 
 Every founding node must be started with the same initial membership. A server that loses its disk must rejoin under a new id.
 

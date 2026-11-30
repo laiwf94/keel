@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import javax.net.ssl.SSLContext;
 
 /** The {@code keel} command line: run a node, or talk to a cluster. */
 public final class Main {
@@ -47,6 +48,7 @@ public final class Main {
         bench                      measure throughput and latency (--workloads write,read-linearizable,read-lease)
 
       client options: --endpoints http://h:p,...  --token T  (or KEEL_ENDPOINTS, KEEL_TOKEN)
+                      --tls-ca ca.crt  trust only this CA for https:// endpoints (KEEL_TLS_CA)
       """;
 
   /** Command-line problems: printed with the usage and exit code 2. */
@@ -252,6 +254,7 @@ public final class Main {
         a.get("cluster-id", "keel"),
         secret,
         peerTls,
+        peerTls,
         a.get("client-token"),
         a.get("admin-token"),
         raft,
@@ -300,11 +303,16 @@ public final class Main {
     return 0;
   }
 
-  static KeelClient client(Args a, Optional<String> token) throws UsageException {
+  static KeelClient client(Args a, Optional<String> token) throws UsageException, IOException {
     return new KeelClient(clientOptions(a, token));
   }
 
-  static KeelClient.Options clientOptions(Args a, Optional<String> token) throws UsageException {
+  /**
+   * Client settings from the flags. With {@code --tls-ca}, {@code https://} endpoints are trusted
+   * only if their certificate comes from that CA; without it, from the JDK's default CAs.
+   */
+  static KeelClient.Options clientOptions(Args a, Optional<String> token)
+      throws UsageException, IOException {
     List<URI> endpoints = new ArrayList<>();
     for (String e : a.get("endpoints", "http://127.0.0.1:8080").split(",", -1)) {
       try {
@@ -317,12 +325,20 @@ public final class Main {
         throw new UsageException("bad endpoint " + e);
       }
     }
-    return new KeelClient.Options(
-        endpoints, token, a.duration("timeout", "2s"), a.duration("retry-for", "10s"));
+    Optional<SSLContext> tls =
+        a.get("tls-ca").isPresent()
+            ? Optional.of(Tls.trusting(Path.of(a.get("tls-ca").get())))
+            : Optional.empty();
+    try {
+      return new KeelClient.Options(
+          endpoints, token, a.duration("timeout", "2s"), a.duration("retry-for", "10s"), tls);
+    } catch (IllegalArgumentException e) {
+      throw new UsageException(e.getMessage());
+    }
   }
 
   private static int client(String cmd, Args a, PrintStream out, PrintStream err)
-      throws UsageException, KeelException, InterruptedException {
+      throws UsageException, KeelException, InterruptedException, IOException {
     List<String> p = a.positional;
     boolean admin = cmd.equals("members") && !p.isEmpty() && !p.get(0).equals("list");
     try (KeelClient c = client(a, admin ? a.get("admin-token") : a.get("token"))) {

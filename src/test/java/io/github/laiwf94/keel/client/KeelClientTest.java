@@ -98,6 +98,28 @@ class KeelClientTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> new KeelClient.Options(List.of(), Optional.empty(), Duration.ZERO, Duration.ZERO));
+    Duration d = Duration.ofSeconds(1);
+    for (List<URI> eps :
+        List.of(
+            List.of(URI.create("https://a:1"), URI.create("http://b:1")),
+            List.of(URI.create("ftp://a:1")),
+            List.of(URI.create("a:1")))) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new KeelClient.Options(eps, Optional.empty(), d, d),
+          eps.toString());
+    }
+    javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getDefault();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new KeelClient.Options(
+                List.of(URI.create("http://a:1")), Optional.empty(), d, d, Optional.of(ctx)));
+    assertEquals(
+        Optional.of(ctx),
+        new KeelClient.Options(
+                List.of(URI.create("https://a:1")), Optional.empty(), d, d, Optional.of(ctx))
+            .tls());
     assertEquals("a%20b%2Fc", KeelClient.encode("a b/c"));
   }
 }

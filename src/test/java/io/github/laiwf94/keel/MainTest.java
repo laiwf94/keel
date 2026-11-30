@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.laiwf94.keel.client.KeelClient;
+import io.github.laiwf94.keel.net.TestPki;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
@@ -16,6 +18,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -131,6 +134,56 @@ class MainTest {
   }
 
   @Test
+  void clientTlsTrustFromTheCaFile() throws Exception {
+    TestPki ca = TestPki.ca(tmp.resolve("pki"), "client-ca");
+    Map<String, String> env = Map.of("KEEL_TLS_CA", ca.caCert().toString());
+    KeelClient.Options o =
+        Main.clientOptions(
+            new Main.Args(new String[] {"get", "--endpoints", "https://127.0.0.1:1"}, 1, env),
+            Optional.empty());
+    assertTrue(o.tls().isPresent());
+    assertEquals("TLSv1.3", o.tls().get().getProtocol());
+    KeelClient.Options plain =
+        Main.clientOptions(
+            new Main.Args(new String[] {"get", "--endpoints", "https://127.0.0.1:1"}, 1, Map.of()),
+            Optional.empty());
+    assertTrue(plain.tls().isEmpty(), "no --tls-ca: the JDK's default CAs");
+    for (String[] bad :
+        new String[][] {
+          {"--endpoints", "http://127.0.0.1:1"},
+          {"--endpoints", "https://127.0.0.1:1,http://127.0.0.1:2"},
+          {"--endpoints", "ftp://127.0.0.1:1"},
+        }) {
+      assertThrows(
+          Main.UsageException.class,
+          () -> Main.clientOptions(new Main.Args(bad, 0, env), Optional.empty()),
+          String.join(" ", bad));
+    }
+    java.io.IOException e =
+        assertThrows(
+            java.io.IOException.class,
+            () ->
+                Main.clientOptions(
+                    new Main.Args(
+                        new String[] {"--endpoints", "https://h:1", "--tls-ca", "missing.crt"},
+                        0,
+                        Map.of()),
+                    Optional.empty()));
+    assertTrue(e.getMessage().contains("--tls-ca"), e.getMessage());
+    ByteArrayOutputStream err = new ByteArrayOutputStream();
+    int code =
+        Main.run(
+            new String[] {
+              "status", "--endpoints", "https://127.0.0.1:1", "--tls-ca", "missing.crt"
+            },
+            Map.of(),
+            new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8));
+    assertEquals(1, code);
+    assertTrue(err.toString(StandardCharsets.UTF_8).contains("cannot read --tls-ca"));
+  }
+
+  @Test
   void serverConfigFromFlagsAndEnvironment() throws Exception {
     Map<String, String> env = new HashMap<>();
     env.put("KEEL_ID", "n1");
@@ -179,6 +232,9 @@ class MainTest {
     assertEquals(
         new Tls.Files(Path.of("n1.crt"), Path.of("n1.key"), Path.of("ca.crt")),
         t.peerTls().orElseThrow());
+    assertEquals(
+        t.peerTls(), t.httpTls(), "the client API serves HTTPS with the node's certificate");
+    assertTrue(c.httpTls().isEmpty());
 
     for (String[] bad :
         new String[][] {

@@ -16,6 +16,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 
 /**
  * A client for one keel cluster. It finds the leader by following redirects, retries on leader
@@ -28,16 +30,41 @@ public final class KeelClient implements AutoCloseable {
   /**
    * Client settings.
    *
-   * @param endpoints base URLs of some or all nodes
+   * @param endpoints base URLs of some or all nodes: all {@code https://} or all {@code http://}
    * @param retryFor how long one call keeps retrying before giving up
+   * @param tls the trust for {@code https://} endpoints, usually {@code Tls.trusting(caFile)} to
+   *     pin the cluster's CA; empty to trust the JDK's default CAs. The server certificate is
+   *     always verified, including that it names the host dialled.
    */
   public record Options(
-      List<URI> endpoints, Optional<String> token, Duration requestTimeout, Duration retryFor) {
+      List<URI> endpoints,
+      Optional<String> token,
+      Duration requestTimeout,
+      Duration retryFor,
+      Optional<SSLContext> tls) {
     public Options {
       if (endpoints.isEmpty()) {
         throw new IllegalArgumentException("at least one endpoint is needed");
       }
       endpoints = List.copyOf(endpoints);
+      long https = endpoints.stream().filter(u -> "https".equals(u.getScheme())).count();
+      for (URI u : endpoints) {
+        if (!"https".equals(u.getScheme()) && !"http".equals(u.getScheme())) {
+          throw new IllegalArgumentException("endpoint must be http:// or https://: " + u);
+        }
+      }
+      if (https != 0 && https != endpoints.size()) {
+        throw new IllegalArgumentException("endpoints must be all https:// or all http://");
+      }
+      if (tls.isPresent() && https == 0) {
+        throw new IllegalArgumentException("a TLS trust is given but no endpoint is https://");
+      }
+    }
+
+    /** Plain settings with the JDK's default trust for any {@code https://} endpoint. */
+    public Options(
+        List<URI> endpoints, Optional<String> token, Duration requestTimeout, Duration retryFor) {
+      this(endpoints, token, requestTimeout, retryFor, Optional.empty());
     }
   }
 
@@ -76,12 +103,15 @@ public final class KeelClient implements AutoCloseable {
 
   public KeelClient(Options opts) {
     this.opts = opts;
-    this.http =
+    HttpClient.Builder b =
         HttpClient.newBuilder()
             .connectTimeout(opts.requestTimeout())
             .version(HttpClient.Version.HTTP_1_1)
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .build();
+            .followRedirects(HttpClient.Redirect.NEVER);
+    opts.tls().ifPresent(b::sslContext);
+    SSLParameters tls13 = new SSLParameters();
+    tls13.setProtocols(new String[] {"TLSv1.3"});
+    this.http = b.sslParameters(tls13).build();
     this.current = opts.endpoints().get(0);
   }
 
@@ -255,6 +285,13 @@ public final class KeelClient implements AutoCloseable {
         Optional<String> loc = r.headers().firstValue("Location");
         if (loc.isPresent()) {
           URI l = URI.create(loc.get());
+          if (!current.getScheme().equals(l.getScheme())) {
+            // Following https to http would send the token and the data in the clear.
+            throw new KeelException(
+                "refusing a redirect from " + current + " to " + loc.get() + ": scheme changed",
+                s,
+                unknown);
+          }
           current = URI.create(l.getScheme() + "://" + l.getRawAuthority());
           continue;
         }

@@ -31,6 +31,8 @@ public final class KeelServer implements AutoCloseable {
    *     Configuration#EMPTY} for a node that will be added to a running cluster
    * @param secret shared by all nodes; peers prove they know it before any message is accepted
    * @param peerTls the certificate, key and CA for mutual TLS between peers; empty for plain TCP
+   * @param httpTls the certificate and key the client API presents over HTTPS; empty for plain
+   *     HTTP. Its CA file is not used: clients are not asked for certificates.
    */
   public record Config(
       String id,
@@ -41,6 +43,7 @@ public final class KeelServer implements AutoCloseable {
       String clusterId,
       String secret,
       Optional<Tls.Files> peerTls,
+      Optional<Tls.Files> httpTls,
       Optional<String> clientToken,
       Optional<String> adminToken,
       RaftOptions raft,
@@ -92,6 +95,10 @@ public final class KeelServer implements AutoCloseable {
     // Bad certificate files stop the node before it touches its data directory.
     Optional<Tls> peerTls =
         c.peerTls().isPresent() ? Optional.of(Tls.load(c.peerTls().get())) : Optional.empty();
+    Optional<Tls> httpTls =
+        c.httpTls().equals(c.peerTls())
+            ? peerTls
+            : c.httpTls().isPresent() ? Optional.of(Tls.load(c.httpTls().get())) : Optional.empty();
     FileStorage storage = new FileStorage(c.dataDir());
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
     PeerTransport transport = null;
@@ -134,6 +141,7 @@ public final class KeelServer implements AutoCloseable {
       HttpApi http =
           new HttpApi(
               c.httpBind(),
+              httpTls,
               loop,
               kv,
               metrics,
@@ -156,6 +164,8 @@ public final class KeelServer implements AutoCloseable {
           transport.port(),
           "http_port",
           http.port(),
+          "http_scheme",
+          http.scheme(),
           "members",
           loop.status().config().ids());
       return new KeelServer(

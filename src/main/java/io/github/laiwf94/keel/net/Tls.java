@@ -1,5 +1,7 @@
 package io.github.laiwf94.keel.net;
 
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -92,6 +94,48 @@ public final class Tls {
     } catch (GeneralSecurityException e) {
       throw new IOException("cannot set up TLS: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * A context for a client of the HTTPS API that trusts only the CA certificates in {@code caFile}
+   * (the CA is pinned: the JDK's default trust store is not consulted) and speaks only TLS 1.3. The
+   * server's certificate must also name the host the client dials, which the JDK's HTTP client
+   * checks.
+   *
+   * @throws IOException if the file cannot be read or holds no certificate
+   */
+  public static SSLContext trusting(Path caFile) throws IOException {
+    List<X509Certificate> cas = certificates(caFile, "--tls-ca");
+    try {
+      KeyStore anchors = KeyStore.getInstance("PKCS12");
+      anchors.load(null, null);
+      for (int i = 0; i < cas.size(); i++) {
+        anchors.setCertificateEntry("ca-" + i, cas.get(i));
+      }
+      TrustManagerFactory tmf = TrustManagerFactory.getInstance("PKIX");
+      tmf.init(anchors);
+      SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+      ctx.init(null, tmf.getTrustManagers(), new SecureRandom());
+      return ctx;
+    } catch (GeneralSecurityException e) {
+      throw new IOException("cannot set up TLS: " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Configures the JDK's HTTPS server to present this node's certificate over TLS 1.3. Clients are
+   * not asked for a certificate: they authenticate with bearer tokens inside the session.
+   */
+  public HttpsConfigurator httpsConfigurator() {
+    return new HttpsConfigurator(context) {
+      @Override
+      public void configure(HttpsParameters params) {
+        SSLParameters p = getSSLContext().getDefaultSSLParameters();
+        p.setProtocols(PROTOCOLS.clone());
+        p.setNeedClientAuth(false);
+        params.setSSLParameters(p);
+      }
+    };
   }
 
   /** The certificate this node presents. */
