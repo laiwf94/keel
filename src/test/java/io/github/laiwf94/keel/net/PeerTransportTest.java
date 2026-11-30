@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel.net;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,6 +14,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -20,13 +24,43 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class PeerTransportTest {
   static final byte[] SECRET = "correct horse battery staple".getBytes(StandardCharsets.UTF_8);
   static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
   static final InetSocketAddress ANY = new InetSocketAddress(LOOPBACK, 0);
+
+  @TempDir static Path pkiDir;
+
+  // Nodes a and b, plus certificates that must be refused, all from CA "one"; node x from CA
+  // "two", which "one" does not trust.
+  static Tls.Files certA;
+  static Tls.Files certB;
+  static Tls.Files expired;
+  static Tls.Files notYetValid;
+  static Tls.Files otherCa;
+  static Tls.Files selfSigned;
+
+  @BeforeAll
+  static void makeCertificates() throws IOException {
+    TestPki one = TestPki.ca(pkiDir.resolve("one"), "one");
+    certA = one.issue("a");
+    certB = one.issue("b");
+    expired = one.issue("old", "-10d", 1);
+    notYetValid = one.issue("early", "+5d", 30);
+    TestPki two = TestPki.ca(pkiDir.resolve("two"), "two");
+    otherCa = two.issue("x");
+    // A certificate signed by nobody one trusts, presented with one's CA as its trust anchor.
+    selfSigned = TestPki.ca(pkiDir.resolve("self"), "self").selfSigned(one.caCert());
+  }
 
   final Map<String, InetSocketAddress> addresses = new ConcurrentHashMap<>();
   final List<PeerTransport> open = new CopyOnWriteArrayList<>();
@@ -42,6 +76,23 @@ class PeerTransportTest {
     PeerTransport t =
         new PeerTransport(
             id, cluster, secret, ANY, p -> Optional.ofNullable(addresses.get(p)), inbox::add, o);
+    t.start();
+    addresses.put(id, new InetSocketAddress(LOOPBACK, t.port()));
+    open.add(t);
+    return t;
+  }
+
+  PeerTransport tlsTransport(String id, Tls.Files files, List<Message> inbox) throws IOException {
+    PeerTransport t =
+        new PeerTransport(
+            id,
+            "c1",
+            SECRET,
+            ANY,
+            p -> Optional.ofNullable(addresses.get(p)),
+            inbox::add,
+            PeerTransport.Options.DEFAULTS,
+            Optional.of(Tls.load(files)));
     t.start();
     addresses.put(id, new InetSocketAddress(LOOPBACK, t.port()));
     open.add(t);
@@ -257,5 +308,184 @@ class PeerTransportTest {
                 p -> Optional.empty(),
                 m -> {},
                 PeerTransport.Options.DEFAULTS));
+  }
+
+  @Test
+  void tlsPeersExchangeMessagesInBothDirections() throws Exception {
+    List<Message> aIn = new CopyOnWriteArrayList<>();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport a = tlsTransport("a", certA, aIn);
+    PeerTransport b = tlsTransport("b", certB, bIn);
+    assertTrue(a.tlsEnabled());
+    for (int i = 1; i <= 500; i++) {
+      a.send(vote("a", "b", i));
+    }
+    b.send(vote("b", "a", 1));
+    await(() -> bIn.size() == 500 && aIn.size() == 1, "delivery");
+    for (int i = 0; i < 500; i++) {
+      assertEquals(i + 1, bIn.get(i).term());
+    }
+    assertEquals(0, a.rejectedCount() + b.rejectedCount());
+    assertEquals(0, a.droppedCount() + b.droppedCount());
+  }
+
+  /** A dialer with {@code bad} is refused by b, and b with {@code bad} is refused by a dialer. */
+  void refusedBothWays(Tls.Files bad) throws Exception {
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = tlsTransport("b", certB, bIn);
+    PeerTransport dialer = tlsTransport("a", bad, List.of());
+    dialer.send(vote("a", "b", 1));
+    await(() -> b.rejectedCount() >= 1, "listener refuses the dialer's certificate");
+    await(() -> dialer.droppedCount() >= 1, "drop on the dialer");
+    assertTrue(bIn.isEmpty());
+
+    List<Message> badIn = new CopyOnWriteArrayList<>();
+    PeerTransport badListener = tlsTransport("c", bad, badIn);
+    PeerTransport good = tlsTransport("d", certA, List.of());
+    good.send(vote("d", "c", 1));
+    await(() -> good.droppedCount() >= 1, "dialer refuses the listener's certificate");
+    Thread.sleep(100);
+    assertTrue(badIn.isEmpty());
+    assertEquals(0, badListener.receivedCount());
+  }
+
+  @Test
+  void expiredCertificatesAreRefused() throws Exception {
+    refusedBothWays(expired);
+  }
+
+  @Test
+  void certificatesNotYetValidAreRefused() throws Exception {
+    refusedBothWays(notYetValid);
+  }
+
+  @Test
+  void certificatesFromAnotherCaAreRefused() throws Exception {
+    refusedBothWays(otherCa);
+  }
+
+  @Test
+  void selfSignedCertificatesAreRefused() throws Exception {
+    refusedBothWays(selfSigned);
+  }
+
+  @Test
+  void tlsListenerRefusesPlainTextAndCertificateLessDialers() throws Exception {
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = tlsTransport("b", certB, bIn);
+    // A plain-text peer that knows the cluster secret still cannot get in.
+    PeerTransport plain = transport("a", "c1", SECRET, List.of());
+    plain.send(vote("a", "b", 1));
+    await(() -> b.rejectedCount() >= 1, "plain-text dialer refused");
+
+    // A TLS client that trusts the CA but presents no certificate of its own.
+    KeyStore anchors = KeyStore.getInstance("PKCS12");
+    anchors.load(null, null);
+    anchors.setCertificateEntry("ca", Tls.certificates(certB.ca(), "ca").get(0));
+    TrustManagerFactory tmf = TrustManagerFactory.getInstance("PKIX");
+    tmf.init(anchors);
+    SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+    ctx.init(null, tmf.getTrustManagers(), null);
+    try (SSLSocket s = (SSLSocket) ctx.getSocketFactory().createSocket(LOOPBACK, b.port())) {
+      SSLParameters p = s.getSSLParameters();
+      p.setProtocols(new String[] {"TLSv1.3"});
+      s.setSSLParameters(p);
+      s.setSoTimeout(5_000);
+      assertThrows(
+          IOException.class,
+          () -> {
+            s.startHandshake();
+            Handshake.dial(
+                new DataInputStream(s.getInputStream()),
+                new DataOutputStream(s.getOutputStream()),
+                "c1",
+                "a",
+                "b",
+                SECRET);
+          });
+    }
+    await(() -> b.rejectedCount() >= 2, "certificate-less dialer refused");
+    assertTrue(bIn.isEmpty());
+
+    // And a TLS dialer cannot talk to a plain-text listener.
+    List<Message> cIn = new CopyOnWriteArrayList<>();
+    PeerTransport c = transport("c", "c1", SECRET, cIn);
+    PeerTransport tlsDialer = tlsTransport("e", certA, List.of());
+    tlsDialer.send(vote("e", "c", 1));
+    await(() -> c.rejectedCount() >= 1 && tlsDialer.droppedCount() >= 1, "mismatch refused");
+    assertTrue(cIn.isEmpty());
+  }
+
+  @Test
+  void tlsStillRequiresTheClusterSecret() throws Exception {
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = tlsTransport("b", certB, bIn);
+    PeerTransport a =
+        new PeerTransport(
+            "a",
+            "c1",
+            "a different secret entirely".getBytes(StandardCharsets.UTF_8),
+            ANY,
+            p -> Optional.ofNullable(addresses.get(p)),
+            m -> {},
+            PeerTransport.Options.DEFAULTS,
+            Optional.of(Tls.load(certA)));
+    open.add(a);
+    a.start();
+    a.send(vote("a", "b", 1));
+    await(() -> b.rejectedCount() >= 1, "rejection");
+    assertTrue(bIn.isEmpty());
+    assertFalse(transport("p", "c1", SECRET, List.of()).tlsEnabled());
+  }
+
+  @Test
+  void tlsFilesAreChecked() throws Exception {
+    Path d = pkiDir.resolve("bad");
+    Files.createDirectories(d);
+    Path missing = d.resolve("missing.pem");
+    Path empty = Files.writeString(d.resolve("empty.pem"), "nothing here\n");
+    Path garbled =
+        Files.writeString(
+            d.resolve("garbled.pem"),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    Path unterminated =
+        Files.writeString(d.resolve("unterminated.pem"), "-----BEGIN CERTIFICATE-----\nAAAA\n");
+    Path badBase64 =
+        Files.writeString(
+            d.resolve("base64.pem"), "-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n");
+    Path notAKey =
+        Files.writeString(
+            d.resolve("notakey.pem"), TestPki.pem("PRIVATE KEY", new byte[] {1, 2, 3, 4}));
+    Path rsaPkcs1 =
+        Files.writeString(
+            d.resolve("rsa.pem"),
+            "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n");
+    Path twoKeys =
+        Files.writeString(
+            d.resolve("two.pem"), Files.readString(certA.key()) + Files.readString(certB.key()));
+
+    for (Tls.Files bad :
+        List.of(
+            new Tls.Files(missing, certA.key(), certA.ca()),
+            new Tls.Files(empty, certA.key(), certA.ca()),
+            new Tls.Files(garbled, certA.key(), certA.ca()),
+            new Tls.Files(unterminated, certA.key(), certA.ca()),
+            new Tls.Files(certA.cert(), missing, certA.ca()),
+            new Tls.Files(certA.cert(), empty, certA.ca()),
+            new Tls.Files(certA.cert(), badBase64, certA.ca()),
+            new Tls.Files(certA.cert(), notAKey, certA.ca()),
+            new Tls.Files(certA.cert(), rsaPkcs1, certA.ca()),
+            new Tls.Files(certA.cert(), twoKeys, certA.ca()),
+            new Tls.Files(certA.cert(), certB.key(), certA.ca()),
+            new Tls.Files(certA.cert(), certA.key(), empty))) {
+      IOException e = assertThrows(IOException.class, () -> Tls.load(bad), bad.toString());
+      assertFalse(e.getMessage().isBlank());
+    }
+    IOException mismatch =
+        assertThrows(
+            IOException.class,
+            () -> Tls.load(new Tls.Files(certA.cert(), certB.key(), certA.ca())));
+    assertTrue(mismatch.getMessage().contains("does not belong"), mismatch.getMessage());
+    assertEquals("CN=a", Tls.load(certA).certificate().getSubjectX500Principal().getName());
   }
 }

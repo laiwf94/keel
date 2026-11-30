@@ -133,7 +133,9 @@ The HTTP API exposes this through `POST /v1/sessions` and the `Keel-Client` and 
 
 Raft needs six message types, most of them small and frequent. keel encodes them in a length-prefixed binary format over persistent TCP connections. gRPC would bring a large dependency tree and code generation for very little here; the codec and transport together are a few hundred lines with every length checked before anything is allocated.
 
-Each node dials one connection to each peer and only writes on it, and only reads on connections peers dial to it. Each connection starts with a mutual challenge-response handshake over a shared cluster secret. Each side proves knowledge of the secret by computing an HMAC-SHA256 over a transcript that includes the other side's fresh nonce, with distinct labels for the two directions so a proof cannot be reflected back. Both sides then derive a per-connection key, and every frame carries an HMAC over a sequence number and the payload, so frames cannot be forged, altered, replayed or reordered within a connection. A peer may only send messages from its own authenticated id. Traffic is authenticated, not encrypted.
+Each node dials one connection to each peer and only writes on it, and only reads on connections peers dial to it. Each connection starts with a mutual challenge-response handshake over a shared cluster secret. Each side proves knowledge of the secret by computing an HMAC-SHA256 over a transcript that includes the other side's fresh nonce, with distinct labels for the two directions so a proof cannot be reflected back. Both sides then derive a per-connection key, and every frame carries an HMAC over a sequence number and the payload, so frames cannot be forged, altered, replayed or reordered within a connection. A peer may only send messages from its own authenticated id.
+
+With `--tls-cert`, `--tls-key` and `--tls-ca`, every peer connection is first wrapped in TLS 1.3 from the JDK's `javax.net.ssl`, with mutual certificate authentication: each side must present a chain that leads to a certificate in the CA file and is within its validity period, so an expired certificate, one not yet valid, a self-signed one or one from another CA is refused before the cluster-secret handshake starts. TLS is layered over the plain socket on the connection's own virtual thread, and the handshake timeout covers both handshakes. Certificates are not checked against host names or node ids: any certificate the CA issued is accepted, and the cluster-secret handshake inside the session then binds the connection to a node id. The handshake and per-frame HMACs stay on inside TLS as defence in depth. Keys are unencrypted PKCS#8 PEM files (RSA, EC or EdDSA); a key that does not belong to the certificate, or a file that cannot be read, stops the node before it opens its data directory. Without the flags, peer traffic is authenticated but not encrypted.
 
 Sending never blocks the event loop. Each peer has a bounded queue drained by its own virtual thread, which reconnects with exponential backoff. When the queue is full or the peer is down, messages are dropped; Raft retries everything that matters.
 
@@ -222,7 +224,7 @@ Only the leader serves linearizable and lease reads. Followers serve only stale 
 
 Each session allows one outstanding request. Concurrent writers need one session each.
 
-Peer traffic is authenticated but not encrypted. Run it on a private network, or put TLS in front of it.
+Client traffic is not encrypted yet, and peer traffic is encrypted only when TLS is configured. Without it, run keel on a private network.
 
 Every founding node must be started with the same initial membership. A server that loses its disk must rejoin under a new id.
 

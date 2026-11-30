@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.SSLSocket;
 
 /**
  * Sends Raft messages to peers over TCP and receives theirs.
@@ -37,6 +38,11 @@ import javax.crypto.spec.SecretKeySpec;
  * connections peers dial to it. Every connection starts with the {@link Handshake}, and every frame
  * after that carries an HMAC over a per-connection sequence number and the payload, so a frame
  * cannot be forged, altered, replayed or reordered within the connection.
+ *
+ * <p>With {@link Tls} configured, every connection is first wrapped in TLS 1.3 with mutual
+ * certificate authentication, so traffic is also encrypted and a peer must hold a certificate the
+ * cluster's CA issued before it can even attempt the handshake. The handshake and frame HMACs stay
+ * on inside TLS as defence in depth.
  *
  * <p>Sending never blocks the caller: messages go into a bounded queue per peer and are dropped
  * when it is full or the peer is unreachable. Raft already tolerates lost messages, and a slow peer
@@ -68,6 +74,7 @@ public final class PeerTransport implements AutoCloseable {
   private final String clusterId;
   private final byte[] secret;
   private final Options opts;
+  private final Optional<Tls> tls;
   private final Function<String, Optional<InetSocketAddress>> resolver;
   private final Consumer<Message> inbound;
   private final ServerSocket server;
@@ -98,6 +105,23 @@ public final class PeerTransport implements AutoCloseable {
       Consumer<Message> inbound,
       Options opts)
       throws IOException {
+    this(selfId, clusterId, secret, bind, resolver, inbound, opts, Optional.empty());
+  }
+
+  /**
+   * As above, with every connection in both directions wrapped in mutual TLS when {@code tls} is
+   * present. All nodes of a cluster must agree: a TLS node and a plain one cannot talk.
+   */
+  public PeerTransport(
+      String selfId,
+      String clusterId,
+      byte[] secret,
+      InetSocketAddress bind,
+      Function<String, Optional<InetSocketAddress>> resolver,
+      Consumer<Message> inbound,
+      Options opts,
+      Optional<Tls> tls)
+      throws IOException {
     if (secret.length < 16) {
       throw new IllegalArgumentException("the cluster secret must be at least 16 bytes");
     }
@@ -107,6 +131,7 @@ public final class PeerTransport implements AutoCloseable {
     this.resolver = resolver;
     this.inbound = inbound;
     this.opts = opts;
+    this.tls = tls;
     this.inboundSlots = new Semaphore(opts.maxInboundConnections());
     this.server = new ServerSocket();
     server.setReuseAddress(true);
@@ -172,10 +197,22 @@ public final class PeerTransport implements AutoCloseable {
     }
   }
 
-  private void serveInbound(Socket s) {
-    try (s) {
-      s.setSoTimeout((int) opts.handshakeTimeout().toMillis());
-      s.setTcpNoDelay(true);
+  /** Whether peer connections are wrapped in TLS. */
+  public boolean tlsEnabled() {
+    return tls.isPresent();
+  }
+
+  private void serveInbound(Socket raw) {
+    try (raw) {
+      // The handshake timeout covers the TLS handshake and the cluster-secret handshake together.
+      raw.setSoTimeout((int) opts.handshakeTimeout().toMillis());
+      raw.setTcpNoDelay(true);
+      Socket s = raw;
+      if (tls.isPresent()) {
+        SSLSocket ssl = tls.get().accept(raw);
+        ssl.startHandshake();
+        s = ssl;
+      }
       DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
       DataOutputStream out = new DataOutputStream(s.getOutputStream());
       Handshake.Session session = Handshake.accept(in, out, clusterId, selfId, secret);
@@ -196,7 +233,7 @@ public final class PeerTransport implements AutoCloseable {
       }
     } finally {
       synchronized (inboundSockets) {
-        inboundSockets.remove(s);
+        inboundSockets.remove(raw);
       }
       inboundSlots.release();
     }
@@ -321,9 +358,15 @@ public final class PeerTransport implements AutoCloseable {
         s.setTcpNoDelay(true);
         s.connect(addr, (int) opts.connectTimeout().toMillis());
         s.setSoTimeout((int) opts.handshakeTimeout().toMillis());
-        DataInputStream in = new DataInputStream(s.getInputStream());
+        Socket stream = s;
+        if (tls.isPresent()) {
+          SSLSocket ssl = tls.get().dial(s, addr);
+          ssl.startHandshake();
+          stream = ssl;
+        }
+        DataInputStream in = new DataInputStream(stream.getInputStream());
         DataOutputStream out =
-            new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 65536));
+            new DataOutputStream(new BufferedOutputStream(stream.getOutputStream(), 65536));
         Handshake.Session session = Handshake.dial(in, out, clusterId, selfId, id, secret);
         socket = s;
         writer = new FrameWriter(out, session.key());

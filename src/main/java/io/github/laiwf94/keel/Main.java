@@ -2,6 +2,7 @@ package io.github.laiwf94.keel;
 
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
+import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Member;
@@ -223,6 +224,7 @@ public final class Main {
     if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 16) {
       throw new UsageException("--secret (or --secret-file) of at least 16 bytes is required");
     }
+    Optional<Tls.Files> peerTls = tlsFiles(a);
     int tickMs = a.integer("tick-ms", 25);
     int electionTicks = a.integer("election-ticks", 10);
     int heartbeatTicks = a.integer("heartbeat-ticks", 2);
@@ -249,6 +251,7 @@ public final class Main {
         initial,
         a.get("cluster-id", "keel"),
         secret,
+        peerTls,
         a.get("client-token"),
         a.get("admin-token"),
         raft,
@@ -258,6 +261,20 @@ public final class Main {
         a.duration("session-timeout", "10m").toMillis(),
         a.integer("max-sessions", 100_000),
         level);
+  }
+
+  /** {@code --tls-cert}, {@code --tls-key} and {@code --tls-ca}: all three, or none. */
+  static Optional<Tls.Files> tlsFiles(Args a) throws UsageException {
+    Optional<String> cert = a.get("tls-cert");
+    Optional<String> key = a.get("tls-key");
+    Optional<String> ca = a.get("tls-ca");
+    if (cert.isEmpty() && key.isEmpty() && ca.isEmpty()) {
+      return Optional.empty();
+    }
+    if (cert.isEmpty() || key.isEmpty() || ca.isEmpty()) {
+      throw new UsageException("--tls-cert, --tls-key and --tls-ca must be given together");
+    }
+    return Optional.of(new Tls.Files(Path.of(cert.get()), Path.of(key.get()), Path.of(ca.get())));
   }
 
   private static int server(Args a, PrintStream out) throws UsageException, IOException {

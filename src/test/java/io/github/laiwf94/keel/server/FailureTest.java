@@ -1,12 +1,17 @@
 package io.github.laiwf94.keel.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
+import io.github.laiwf94.keel.net.TestPki;
+import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.raft.RaftNode;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.net.URI;
@@ -14,6 +19,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -380,6 +386,53 @@ class FailureTest {
       assertTrue(o instanceof TransferOutcome.Rejected, o.toString());
       c.shutdown("n1");
       assertTrue(c.logs.toString(StandardCharsets.UTF_8).contains("handoff_failed"));
+    }
+  }
+
+  @Test
+  void mutualTlsBetweenPeersSurvivesALeaderKillAndKeepsOutAnotherCasNode() throws Exception {
+    TestPki ca = TestPki.ca(tmp.resolve("pki"), "cluster-ca");
+    TestPki stranger = TestPki.ca(tmp.resolve("pki-other"), "other-ca");
+    try (LocalCluster c = new LocalCluster(tmp.resolve("tls"), 3)) {
+      c.peerTls.put("n1", ca.issue("n1"));
+      c.peerTls.put("n2", ca.issue("n2"));
+      c.peerTls.put("n3", ca.issue("n3"));
+      c.startAll();
+      String old = c.leaderId();
+      Writers w = new Writers(c, 4);
+      Thread.sleep(500);
+      int before = w.acked.size();
+      c.stop(old);
+      c.awaitLeader();
+      Thread.sleep(500);
+      w.close();
+      assertTrue(w.acked.size() > before, "no progress over TLS after the leader died");
+      verifyAll(c, w.acked);
+      // The old leader comes back with a certificate from a CA the others do not trust: the
+      // remaining two keep committing and it never hears from them.
+      c.peerTls.put(old, stranger.issue(old));
+      KeelServer outsider = c.start(old);
+      Thread.sleep(300);
+      long applied = outsider.loop().status().appliedIndex();
+      try (KeelClient k = client(c)) {
+        for (int i = 0; i < 20; i++) {
+          k.put("after-" + i, "v".getBytes(StandardCharsets.UTF_8));
+        }
+      }
+      Thread.sleep(500);
+      assertEquals(applied, outsider.loop().status().appliedIndex());
+      assertNotEquals(RaftNode.Role.LEADER, outsider.loop().status().role());
+    }
+  }
+
+  @Test
+  void unreadableTlsFilesStopTheNodeBeforeItOpensItsData() throws Exception {
+    try (LocalCluster c = new LocalCluster(tmp.resolve("bad-tls"), 1)) {
+      Path missing = tmp.resolve("missing.pem");
+      c.peerTls.put("n1", new Tls.Files(missing, missing, missing));
+      IOException e = assertThrows(IOException.class, () -> c.start("n1"));
+      assertTrue(e.getMessage().contains("--tls-cert"), e.getMessage());
+      assertFalse(Files.exists(c.root.resolve("n1")));
     }
   }
 }

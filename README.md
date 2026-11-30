@@ -26,6 +26,8 @@ java -jar build/libs/keel-0.1.0.jar server --id n1 \
   --peer-bind 127.0.0.1:7001 --http-bind 127.0.0.1:8081 --data data/n1 --secret "$KEEL_CLUSTER_SECRET"
 ```
 
+To encrypt traffic between nodes, give every node `--tls-cert node.crt --tls-key node.key --tls-ca ca.crt`: PEM files with the node's certificate chain, its unencrypted PKCS#8 private key (`openssl pkcs8 -topk8 -nocrypt` converts other formats) and the CA certificates it trusts. Peers then speak TLS 1.3 and each must present a valid certificate from that CA; the cluster secret is still checked inside the TLS session. All nodes of a cluster must use TLS, or none.
+
 Every flag can also be set as an environment variable, for example `KEEL_ID` for `--id`. Each member is `id@peer-address@client-address`; the client address is what followers put in their redirects, so it must be reachable by clients.
 
 ## Talking to it over HTTP

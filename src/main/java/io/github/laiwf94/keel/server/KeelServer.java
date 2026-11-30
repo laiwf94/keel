@@ -2,6 +2,7 @@ package io.github.laiwf94.keel.server;
 
 import io.github.laiwf94.keel.kv.KvMachine;
 import io.github.laiwf94.keel.net.PeerTransport;
+import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Configuration;
@@ -29,6 +30,7 @@ public final class KeelServer implements AutoCloseable {
    * @param initial the cluster's first configuration, identical on every founding node; {@link
    *     Configuration#EMPTY} for a node that will be added to a running cluster
    * @param secret shared by all nodes; peers prove they know it before any message is accepted
+   * @param peerTls the certificate, key and CA for mutual TLS between peers; empty for plain TCP
    */
   public record Config(
       String id,
@@ -38,6 +40,7 @@ public final class KeelServer implements AutoCloseable {
       Configuration initial,
       String clusterId,
       String secret,
+      Optional<Tls.Files> peerTls,
       Optional<String> clientToken,
       Optional<String> adminToken,
       RaftOptions raft,
@@ -86,6 +89,9 @@ public final class KeelServer implements AutoCloseable {
       throws IOException {
     Log log = new Log(c.id(), logOut, Clock.systemUTC(), c.logLevel());
     Metrics metrics = new Metrics();
+    // Bad certificate files stop the node before it touches its data directory.
+    Optional<Tls> peerTls =
+        c.peerTls().isPresent() ? Optional.of(Tls.load(c.peerTls().get())) : Optional.empty();
     FileStorage storage = new FileStorage(c.dataDir());
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
     PeerTransport transport = null;
@@ -100,7 +106,8 @@ public final class KeelServer implements AutoCloseable {
               peer ->
                   loopRef.get().status().config().member(peer).map(m -> address(m.peerAddress())),
               m -> loopRef.get().receive(m),
-              PeerTransport.Options.DEFAULTS);
+              PeerTransport.Options.DEFAULTS,
+              peerTls);
       PeerTransport t = transport;
       metrics.counter("keel_peer_sent_total", "Messages sent to peers.", t::sentCount);
       metrics.counter(

@@ -1,5 +1,6 @@
 package io.github.laiwf94.keel.server;
 
+import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Member;
@@ -37,6 +38,9 @@ final class LocalCluster implements AutoCloseable {
   Optional<String> clientToken = Optional.empty();
   Optional<String> adminToken = Optional.empty();
   Duration requestTimeout = Duration.ofSeconds(3);
+
+  /** Per node: the certificate files for mutual TLS between peers; plain TCP for nodes not here. */
+  final Map<String, Tls.Files> peerTls = new java.util.HashMap<>();
 
   LocalCluster(Path root, int n) throws IOException {
     this(root, n, false);
@@ -97,6 +101,7 @@ final class LocalCluster implements AutoCloseable {
         initial,
         "test",
         SECRET,
+        Optional.ofNullable(peerTls.get(id)),
         clientToken,
         adminToken,
         RaftOptions.DEFAULTS,

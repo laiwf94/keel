@@ -1,0 +1,237 @@
+package io.github.laiwf94.keel.net;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Locale;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManagerFactory;
+
+/**
+ * TLS 1.3 with mutual certificate authentication, from PEM files and the JDK alone.
+ *
+ * <p>A node presents the certificate chain in {@code cert} with the private key in {@code key}, and
+ * accepts a peer only if the peer's chain leads to one of the certificates in {@code ca} and every
+ * certificate in it is within its validity period. Peer names are not checked against the
+ * certificate: any certificate the CA issued is accepted, and the cluster-secret {@link Handshake}
+ * that runs inside the TLS session then binds the connection to a node id.
+ */
+public final class Tls {
+  /** The three PEM files a node is configured with. */
+  public record Files(Path cert, Path key, Path ca) {}
+
+  private static final String[] PROTOCOLS = {"TLSv1.3"};
+  private static final char[] NO_PASSWORD = new char[0];
+
+  private final SSLContext context;
+  private final X509Certificate certificate;
+
+  private Tls(SSLContext context, X509Certificate certificate) {
+    this.context = context;
+    this.certificate = certificate;
+  }
+
+  /**
+   * Reads and checks the files: the chain must be non-empty, the key must be an unencrypted PKCS#8
+   * key that belongs to the first certificate, and the CA file must hold at least one certificate.
+   *
+   * @throws IOException if a file cannot be read or does not hold what it should
+   */
+  public static Tls load(Files f) throws IOException {
+    List<X509Certificate> chain = certificates(f.cert(), "--tls-cert");
+    PrivateKey key = privateKey(f.key());
+    List<X509Certificate> cas = certificates(f.ca(), "--tls-ca");
+    return of(chain, key, cas);
+  }
+
+  static Tls of(List<X509Certificate> chain, PrivateKey key, List<X509Certificate> cas)
+      throws IOException {
+    if (!matches(key, chain.get(0))) {
+      throw new IOException(
+          "the --tls-key does not belong to the first certificate in --tls-cert ("
+              + chain.get(0).getSubjectX500Principal().getName()
+              + ")");
+    }
+    try {
+      KeyStore identity = KeyStore.getInstance("PKCS12");
+      identity.load(null, null);
+      identity.setKeyEntry("node", key, NO_PASSWORD, chain.toArray(new Certificate[0]));
+      KeyManagerFactory kmf = KeyManagerFactory.getInstance("PKIX");
+      kmf.init(identity, NO_PASSWORD);
+
+      KeyStore anchors = KeyStore.getInstance("PKCS12");
+      anchors.load(null, null);
+      for (int i = 0; i < cas.size(); i++) {
+        anchors.setCertificateEntry("ca-" + i, cas.get(i));
+      }
+      TrustManagerFactory tmf = TrustManagerFactory.getInstance("PKIX");
+      tmf.init(anchors);
+
+      SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+      ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
+      return new Tls(ctx, chain.get(0));
+    } catch (GeneralSecurityException e) {
+      throw new IOException("cannot set up TLS: " + e.getMessage(), e);
+    }
+  }
+
+  /** The certificate this node presents. */
+  public X509Certificate certificate() {
+    return certificate;
+  }
+
+  /**
+   * Layers the listening side of a TLS session over an accepted connection. The handshake runs on
+   * the first read or write, or on {@link SSLSocket#startHandshake()}, and fails unless the dialer
+   * presents a certificate the CA issued. Closing the returned socket closes {@code raw}.
+   */
+  SSLSocket accept(Socket raw) throws IOException {
+    SSLSocket s =
+        (SSLSocket)
+            context
+                .getSocketFactory()
+                .createSocket(raw, raw.getInetAddress().getHostAddress(), raw.getPort(), true);
+    s.setUseClientMode(false);
+    SSLParameters p = s.getSSLParameters();
+    p.setProtocols(PROTOCOLS);
+    p.setNeedClientAuth(true);
+    s.setSSLParameters(p);
+    return s;
+  }
+
+  /** Layers the dialing side of a TLS session over a connected socket. */
+  SSLSocket dial(Socket raw, InetSocketAddress peer) throws IOException {
+    SSLSocket s =
+        (SSLSocket)
+            context
+                .getSocketFactory()
+                .createSocket(raw, peer.getHostString(), peer.getPort(), true);
+    s.setUseClientMode(true);
+    SSLParameters p = s.getSSLParameters();
+    p.setProtocols(PROTOCOLS);
+    s.setSSLParameters(p);
+    return s;
+  }
+
+  static List<X509Certificate> certificates(Path file, String flag) throws IOException {
+    List<byte[]> blocks = pem(read(file, flag), "CERTIFICATE");
+    if (blocks.isEmpty()) {
+      throw new IOException(flag + " " + file + " holds no PEM CERTIFICATE block");
+    }
+    List<X509Certificate> out = new ArrayList<>();
+    try {
+      CertificateFactory cf = CertificateFactory.getInstance("X.509");
+      for (byte[] der : blocks) {
+        out.add((X509Certificate) cf.generateCertificate(new ByteArrayInputStream(der)));
+      }
+    } catch (GeneralSecurityException e) {
+      throw new IOException(flag + " " + file + " holds a malformed certificate", e);
+    }
+    return out;
+  }
+
+  static PrivateKey privateKey(Path file) throws IOException {
+    String text = read(file, "--tls-key");
+    for (String other : List.of("ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY")) {
+      if (text.contains("-----BEGIN " + other + "-----")) {
+        throw new IOException(
+            "--tls-key "
+                + file
+                + " holds an "
+                + other
+                + "; convert it to an unencrypted PKCS#8 key with"
+                + " openssl pkcs8 -topk8 -nocrypt");
+      }
+    }
+    List<byte[]> blocks = pem(text, "PRIVATE KEY");
+    if (blocks.size() != 1) {
+      throw new IOException(
+          "--tls-key "
+              + file
+              + " must hold exactly one PEM PRIVATE KEY block, not "
+              + blocks.size());
+    }
+    PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(blocks.get(0));
+    for (String alg : List.of("RSA", "EC", "Ed25519", "Ed448")) {
+      try {
+        return KeyFactory.getInstance(alg).generatePrivate(spec);
+      } catch (GeneralSecurityException e) {
+        // Not this algorithm; try the next.
+      }
+    }
+    throw new IOException("--tls-key " + file + " is not an RSA, EC or EdDSA PKCS#8 key");
+  }
+
+  /** Whether {@code key} is the private half of the certificate's public key. */
+  private static boolean matches(PrivateKey key, X509Certificate cert) throws IOException {
+    String alg =
+        switch (key.getAlgorithm().toUpperCase(Locale.ROOT)) {
+          case "RSA" -> "SHA256withRSA";
+          case "EC" -> "SHA256withECDSA";
+          default -> "EdDSA";
+        };
+    byte[] probe = "keel key check".getBytes(StandardCharsets.US_ASCII);
+    try {
+      Signature signer = Signature.getInstance(alg);
+      signer.initSign(key);
+      signer.update(probe);
+      byte[] sig = signer.sign();
+      Signature verifier = Signature.getInstance(alg);
+      verifier.initVerify(cert.getPublicKey());
+      verifier.update(probe);
+      return verifier.verify(sig);
+    } catch (GeneralSecurityException e) {
+      // A key of another type than the certificate's: they cannot match.
+      return false;
+    }
+  }
+
+  private static String read(Path file, String flag) throws IOException {
+    try {
+      return java.nio.file.Files.readString(file, StandardCharsets.US_ASCII);
+    } catch (IOException e) {
+      throw new IOException("cannot read " + flag + " " + file + ": " + e.getMessage(), e);
+    }
+  }
+
+  /** The decoded bodies of every {@code -----BEGIN type-----} block, in order. */
+  static List<byte[]> pem(String text, String type) throws IOException {
+    String begin = "-----BEGIN " + type + "-----";
+    String end = "-----END " + type + "-----";
+    List<byte[]> out = new ArrayList<>();
+    int at = 0;
+    while ((at = text.indexOf(begin, at)) >= 0) {
+      int body = at + begin.length();
+      int stop = text.indexOf(end, body);
+      if (stop < 0) {
+        throw new IOException("PEM " + type + " block without its END line");
+      }
+      try {
+        out.add(Base64.getMimeDecoder().decode(text.substring(body, stop)));
+      } catch (IllegalArgumentException e) {
+        throw new IOException("PEM " + type + " block is not valid base64", e);
+      }
+      at = stop + end.length();
+    }
+    return out;
+  }
+}

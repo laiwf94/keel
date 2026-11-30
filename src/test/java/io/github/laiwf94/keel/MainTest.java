@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
 import java.io.ByteArrayOutputStream;
@@ -166,6 +167,18 @@ class MainTest {
     assertTrue(j.initial().isEmpty());
     assertEquals("from a file, long enough", j.secret());
     assertEquals(9, j.httpBind().getPort());
+    assertTrue(c.peerTls().isEmpty());
+    KeelServer.Config t =
+        Main.serverConfig(
+            new Main.Args(
+                new String[] {
+                  "server", "--tls-cert", "n1.crt", "--tls-key", "n1.key", "--tls-ca", "ca.crt"
+                },
+                1,
+                env));
+    assertEquals(
+        new Tls.Files(Path.of("n1.crt"), Path.of("n1.key"), Path.of("ca.crt")),
+        t.peerTls().orElseThrow());
 
     for (String[] bad :
         new String[][] {
@@ -176,6 +189,9 @@ class MainTest {
           {"--tick-ms", "0"},
           {"--log-level", "loud"},
           {"--peer-bind", "x"},
+          {"--tls-cert", "n1.crt"},
+          {"--tls-cert", "n1.crt", "--tls-key", "n1.key"},
+          {"--tls-ca", "ca.crt"},
         }) {
       String[] argv = new String[bad.length + 1];
       argv[0] = "server";
