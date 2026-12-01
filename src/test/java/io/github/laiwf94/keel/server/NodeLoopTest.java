@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -167,6 +168,21 @@ class NodeLoopTest {
         n1.addServer(new Member("n2", "h:1", "h:2", true)).get(5, TimeUnit.SECONDS));
     assertInstanceOf(Outcome.Applied.class, n1.removeServer("n2").get(5, TimeUnit.SECONDS));
     await(() -> logs.toString(StandardCharsets.UTF_8).contains("\"event\":\"configuration\""));
+  }
+
+  @Test
+  void aCompletedMembershipChangeIsAlreadyInTheStatus() throws Exception {
+    // HttpApi answers a membership change with status().config(), read as soon as the future
+    // completes, so the change must be published before the future completes.
+    NodeLoop n1 = loop("n1", config(1), new MemStorage(), () -> {});
+    await(() -> n1.status().role() == RaftNode.Role.LEADER);
+    for (int i = 0; i < 200; i++) {
+      Member m = new Member("n9", "h:1", "h:2", false);
+      assertInstanceOf(Outcome.Applied.class, n1.addServer(m).get(5, TimeUnit.SECONDS));
+      assertTrue(n1.status().config().contains("n9"), "add " + i);
+      assertInstanceOf(Outcome.Applied.class, n1.removeServer("n9").get(5, TimeUnit.SECONDS));
+      assertFalse(n1.status().config().contains("n9"), "remove " + i);
+    }
   }
 
   @Test

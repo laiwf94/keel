@@ -57,6 +57,11 @@ public final class NodeLoop implements AutoCloseable {
   private final Thread thread;
   // Leadership transfers waiting for an outcome. Touched only on the loop thread.
   private final List<TransferWatch> transfers = new ArrayList<>();
+  // Write and membership outcomes reached in this round, completed only after the round's status is
+  // published, so a caller that sees its write applied also sees it in status(). Touched only on
+  // the loop thread.
+  private final List<CompletableFuture<Outcome>> doneFutures = new ArrayList<>();
+  private final List<Outcome> doneOutcomes = new ArrayList<>();
   private volatile NodeStatus status;
   private volatile boolean running = true;
 
@@ -148,7 +153,12 @@ public final class NodeLoop implements AutoCloseable {
     Consumer<Outcome> done =
         o -> {
           proposalSeconds.observeNanos(System.nanoTime() - start);
-          f.complete(o);
+          if (thread.equals(Thread.currentThread())) {
+            doneFutures.add(f);
+            doneOutcomes.add(o);
+          } else {
+            f.complete(o);
+          }
         };
     if (!submit(() -> action.accept(done))) {
       overloaded.inc();
@@ -329,6 +339,7 @@ public final class NodeLoop implements AutoCloseable {
         }
         replica.process();
         publishStatus();
+        completeOutcomes();
         checkTransfers();
       }
     } catch (InterruptedException e) {
@@ -338,8 +349,17 @@ public final class NodeLoop implements AutoCloseable {
       log.error("fatal", "error", e.toString());
       onFatal.run();
     } finally {
+      completeOutcomes();
       failTransfers();
     }
+  }
+
+  private void completeOutcomes() {
+    for (int i = 0; i < doneFutures.size(); i++) {
+      doneFutures.get(i).complete(doneOutcomes.get(i));
+    }
+    doneFutures.clear();
+    doneOutcomes.clear();
   }
 
   private void publishStatus() {
