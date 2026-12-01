@@ -45,6 +45,9 @@ final class LocalCluster implements AutoCloseable {
   /** Per node: the certificate files the client API serves HTTPS with; plain HTTP otherwise. */
   final Map<String, Tls.Files> httpTls = new java.util.HashMap<>();
 
+  // How often nodes check their TLS files for changes.
+  Duration tlsReloadInterval = Duration.ofMillis(100);
+
   LocalCluster(Path root, int n) throws IOException {
     this(root, n, false);
   }
@@ -106,6 +109,7 @@ final class LocalCluster implements AutoCloseable {
         SECRET,
         Optional.ofNullable(peerTls.get(id)),
         Optional.ofNullable(httpTls.get(id)),
+        tlsReloadInterval,
         clientToken,
         adminToken,
         RaftOptions.DEFAULTS,

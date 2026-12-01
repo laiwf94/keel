@@ -28,6 +28,8 @@ final class ProcessCluster implements AutoCloseable {
   final Map<String, int[]> ports = new LinkedHashMap<>();
   final Map<String, Process> procs = new LinkedHashMap<>();
   final HttpClient http = HttpClient.newHttpClient();
+  // Flags added to every node's command line.
+  final List<String> extraArgs = new ArrayList<>();
   private final String members;
 
   ProcessCluster(Path root, int n) throws IOException {
@@ -76,6 +78,7 @@ final class ProcessCluster implements AutoCloseable {
             "10",
             "--snapshot-every",
             "200");
+    pb.command().addAll(extraArgs);
     pb.redirectErrorStream(true);
     pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile(id).toFile()));
     Process proc = pb.start();

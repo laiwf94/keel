@@ -234,6 +234,11 @@ class MainTest {
         t.peerTls().orElseThrow());
     assertEquals(
         t.peerTls(), t.httpTls(), "the client API serves HTTPS with the node's certificate");
+    assertEquals(Duration.ofSeconds(1), t.tlsReloadInterval(), "TLS files are polled every second");
+    KeelServer.Config sighupOnly =
+        Main.serverConfig(
+            new Main.Args(new String[] {"server", "--tls-reload-interval", "0s"}, 1, env));
+    assertTrue(sighupOnly.tlsReloadInterval().isZero());
     assertTrue(c.httpTls().isEmpty());
 
     for (String[] bad :
@@ -248,6 +253,8 @@ class MainTest {
           {"--tls-cert", "n1.crt"},
           {"--tls-cert", "n1.crt", "--tls-key", "n1.key"},
           {"--tls-ca", "ca.crt"},
+          {"--tls-reload-interval", "-1s"},
+          {"--tls-reload-interval", "soon"},
         }) {
       String[] argv = new String[bad.length + 1];
       argv[0] = "server";

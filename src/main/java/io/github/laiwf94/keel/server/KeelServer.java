@@ -16,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +35,8 @@ public final class KeelServer implements AutoCloseable {
    * @param peerTls the certificate, key and CA for mutual TLS between peers; empty for plain TCP
    * @param httpTls the certificate and key the client API presents over HTTPS; empty for plain
    *     HTTP. Its CA file is not used: clients are not asked for certificates.
+   * @param tlsReloadInterval how often the TLS files are checked for changes; zero to check only
+   *     when {@link KeelServer#reloadTls()} is called
    */
   public record Config(
       String id,
@@ -44,6 +48,7 @@ public final class KeelServer implements AutoCloseable {
       String secret,
       Optional<Tls.Files> peerTls,
       Optional<Tls.Files> httpTls,
+      Duration tlsReloadInterval,
       Optional<String> clientToken,
       Optional<String> adminToken,
       RaftOptions raft,
@@ -58,6 +63,7 @@ public final class KeelServer implements AutoCloseable {
   private final PeerTransport transport;
   private final NodeLoop loop;
   private final HttpApi http;
+  private final Optional<TlsReloader> tlsReloader;
   private final Log log;
   private final Duration handoffTimeout;
   private boolean closed;
@@ -67,12 +73,14 @@ public final class KeelServer implements AutoCloseable {
       PeerTransport transport,
       NodeLoop loop,
       HttpApi http,
+      Optional<TlsReloader> tlsReloader,
       Log log,
       Duration handoffTimeout) {
     this.storage = storage;
     this.transport = transport;
     this.loop = loop;
     this.http = http;
+    this.tlsReloader = tlsReloader;
     this.log = log;
     this.handoffTimeout = handoffTimeout;
   }
@@ -99,6 +107,33 @@ public final class KeelServer implements AutoCloseable {
         c.httpTls().equals(c.peerTls())
             ? peerTls
             : c.httpTls().isPresent() ? Optional.of(Tls.load(c.httpTls().get())) : Optional.empty();
+    List<Tls> identities = new ArrayList<>();
+    peerTls.ifPresent(identities::add);
+    httpTls.ifPresent(identities::add);
+    Optional<TlsReloader> reloader =
+        identities.isEmpty()
+            ? Optional.empty()
+            : Optional.of(
+                new TlsReloader(
+                    TlsReloader.distinct(identities),
+                    c.tlsReloadInterval(),
+                    log,
+                    Clock.systemUTC()));
+    reloader.ifPresent(
+        r -> {
+          metrics.counter(
+              "keel_tls_reloads_total",
+              "TLS identities switched to new certificate files.",
+              r::reloads);
+          metrics.counter(
+              "keel_tls_reload_failures_total",
+              "Checks that found TLS files that could not be used; the old ones stay in use.",
+              r::failures);
+          metrics.gauge(
+              "keel_tls_cert_expiry_seconds",
+              "Seconds until the first TLS certificate in use expires.",
+              r::secondsToExpiry);
+        });
     FileStorage storage = new FileStorage(c.dataDir());
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
     PeerTransport transport = null;
@@ -158,6 +193,7 @@ public final class KeelServer implements AutoCloseable {
       transport.start();
       loop.start();
       http.start();
+      reloader.ifPresent(TlsReloader::start);
       log.info(
           "listening",
           "peer_port",
@@ -169,7 +205,7 @@ public final class KeelServer implements AutoCloseable {
           "members",
           loop.status().config().ids());
       return new KeelServer(
-          storage, transport, loop, http, log, handoffTimeout(c.raft(), c.loop()));
+          storage, transport, loop, http, reloader, log, handoffTimeout(c.raft(), c.loop()));
     } catch (IOException | RuntimeException e) {
       if (loop != null) {
         loop.close();
@@ -214,6 +250,25 @@ public final class KeelServer implements AutoCloseable {
   }
 
   /**
+   * Asks for the TLS certificate, key and CA files to be read again now (the command line calls
+   * this on SIGHUP). New connections use the new files if they are valid; open connections are
+   * kept. Does nothing on a node without TLS.
+   */
+  public void reloadTls() {
+    tlsReloader.ifPresent(TlsReloader::trigger);
+  }
+
+  /** The peer transport, for tests. */
+  PeerTransport transport() {
+    return transport;
+  }
+
+  /** The TLS reloader, for tests. */
+  Optional<TlsReloader> tlsReloader() {
+    return tlsReloader;
+  }
+
+  /**
    * Stops the node gracefully: a leader first hands leadership to the most caught-up voter, while
    * both ports stay open so the handoff can finish and clients are pointed at the new leader, then
    * everything closes. A leader that cannot hand off (it is the only voter, or no voter takes over
@@ -235,6 +290,7 @@ public final class KeelServer implements AutoCloseable {
     }
     closed = true;
     log.info("stopping");
+    tlsReloader.ifPresent(TlsReloader::close);
     http.close();
     transport.close();
     loop.close();

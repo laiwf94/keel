@@ -227,6 +227,10 @@ public final class Main {
       throw new UsageException("--secret (or --secret-file) of at least 16 bytes is required");
     }
     Optional<Tls.Files> peerTls = tlsFiles(a);
+    Duration tlsReloadInterval = a.duration("tls-reload-interval", "1s");
+    if (tlsReloadInterval.isNegative()) {
+      throw new UsageException("--tls-reload-interval must not be negative");
+    }
     int tickMs = a.integer("tick-ms", 25);
     int electionTicks = a.integer("election-ticks", 10);
     int heartbeatTicks = a.integer("heartbeat-ticks", 2);
@@ -255,6 +259,7 @@ public final class Main {
         secret,
         peerTls,
         peerTls,
+        tlsReloadInterval,
         a.get("client-token"),
         a.get("admin-token"),
         raft,
@@ -288,6 +293,11 @@ public final class Main {
     CountDownLatch stopped = new CountDownLatch(1);
     // A node that cannot write to disk must stop at once rather than keep talking to peers.
     KeelServer s = KeelServer.start(c, out, () -> Runtime.getRuntime().halt(70));
+    // SIGHUP rereads the TLS files at once instead of stopping the JVM, as it would by default.
+    if (c.peerTls().isPresent() && !Signals.onHangup(s::reloadTls)) {
+      new Log(c.id(), out, java.time.Clock.systemUTC(), c.logLevel())
+          .warn("sighup_unavailable", "tls_reload_interval", c.tlsReloadInterval());
+    }
     Runtime.getRuntime()
         .addShutdownHook(
             new Thread(
