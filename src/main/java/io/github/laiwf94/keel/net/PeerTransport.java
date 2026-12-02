@@ -408,6 +408,12 @@ public final class PeerTransport implements AutoCloseable {
     }
   }
 
+  /**
+   * Closes the listener and every connection. Returns once the peer port is free to bind again:
+   * closing a socket that a virtual thread is blocked accepting on only releases the port when that
+   * thread next runs, so this waits for the accepting thread to finish, for up to the handshake
+   * timeout.
+   */
   @Override
   public void close() {
     closed = true;
@@ -425,6 +431,15 @@ public final class PeerTransport implements AutoCloseable {
     }
     synchronized (inboundSockets) {
       inboundSockets.forEach(PeerTransport::closeQuietly);
+    }
+    if (acceptor != null) {
+      try {
+        if (!acceptor.join(opts.handshakeTimeout())) {
+          throw new IllegalStateException("the peer listener did not stop");
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 }

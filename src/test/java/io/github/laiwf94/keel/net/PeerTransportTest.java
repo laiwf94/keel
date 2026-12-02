@@ -296,6 +296,38 @@ class PeerTransportTest {
   }
 
   @Test
+  void thePeerPortCanBeBoundAgainAsSoonAsCloseReturns() throws Exception {
+    // Keep every carrier thread of the virtual-thread scheduler busy for a moment, so the thread
+    // blocked accepting on the listener cannot run. Closing a socket a virtual thread is blocked
+    // on only releases the port when that thread runs, so close() must wait for it.
+    PeerTransport t = transport("a", "c1", SECRET, List.of());
+    int port = t.port();
+    Thread.sleep(100); // until the listener's thread is blocked accepting
+    long until = System.nanoTime() + Duration.ofMillis(300).toNanos();
+    List<Thread> busy = new java.util.ArrayList<>();
+    for (int i = 0; i < Runtime.getRuntime().availableProcessors(); i++) {
+      busy.add(
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    while (System.nanoTime() < until) {
+                      Thread.onSpinWait();
+                    }
+                  }));
+    }
+    t.close();
+    try (java.net.ServerSocket again = new java.net.ServerSocket()) {
+      again.setReuseAddress(true);
+      again.bind(new InetSocketAddress(LOOPBACK, port));
+      assertEquals(port, again.getLocalPort());
+    } finally {
+      for (Thread b : busy) {
+        b.join();
+      }
+    }
+  }
+
+  @Test
   void shortSecretsAreRefused() {
     assertThrows(
         IllegalArgumentException.class,
