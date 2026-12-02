@@ -219,6 +219,22 @@ class MainTest {
                 joinEnv));
     assertTrue(j.initial().isEmpty());
     assertEquals("from a file, long enough", j.secret());
+    assertTrue(c.nextSecret().isEmpty(), "no rotation unless asked for");
+    KeelServer.Config rotating =
+        Main.serverConfig(
+            new Main.Args(
+                new String[] {"server", "--next-secret", "the next one, long enough"}, 1, env));
+    assertEquals("sixteen bytes at least", rotating.secret());
+    assertEquals("the next one, long enough", rotating.nextSecret().orElseThrow());
+    Path nextFile = tmp.resolve("next-secret");
+    Files.writeString(nextFile, "next from a file, long enough\n");
+    Map<String, String> nextEnv = new HashMap<>(env);
+    nextEnv.put("KEEL_NEXT_SECRET_FILE", nextFile.toString());
+    assertEquals(
+        "next from a file, long enough",
+        Main.serverConfig(new Main.Args(new String[] {"server"}, 1, nextEnv))
+            .nextSecret()
+            .orElseThrow());
     assertEquals(9, j.httpBind().getPort());
     assertTrue(c.peerTls().isEmpty());
     KeelServer.Config t =
@@ -246,6 +262,8 @@ class MainTest {
           {"--id", "bad id"},
           {"--members", "n2@h:1@h:2"},
           {"--secret", "short"},
+          {"--next-secret", "short"},
+          {"--next-secret", "sixteen bytes at least"},
           {"--election-ticks", "1"},
           {"--tick-ms", "0"},
           {"--log-level", "loud"},

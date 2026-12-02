@@ -226,6 +226,19 @@ public final class Main {
     if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 16) {
       throw new UsageException("--secret (or --secret-file) of at least 16 bytes is required");
     }
+    Optional<String> nextSecret = a.get("next-secret");
+    if (nextSecret.isEmpty() && a.get("next-secret-file").isPresent()) {
+      nextSecret =
+          Optional.of(
+              Files.readString(Path.of(a.get("next-secret-file").get()), StandardCharsets.UTF_8)
+                  .trim());
+    }
+    if (nextSecret.isPresent() && nextSecret.get().getBytes(StandardCharsets.UTF_8).length < 16) {
+      throw new UsageException("--next-secret (or --next-secret-file) must be at least 16 bytes");
+    }
+    if (nextSecret.isPresent() && nextSecret.get().equals(secret)) {
+      throw new UsageException("--next-secret must differ from --secret");
+    }
     Optional<Tls.Files> peerTls = tlsFiles(a);
     Duration tlsReloadInterval = a.duration("tls-reload-interval", "1s");
     if (tlsReloadInterval.isNegative()) {
@@ -257,6 +270,7 @@ public final class Main {
         initial,
         a.get("cluster-id", "keel"),
         secret,
+        nextSecret,
         peerTls,
         peerTls,
         tlsReloadInterval,

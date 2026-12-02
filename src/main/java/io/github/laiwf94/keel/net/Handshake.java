@@ -10,6 +10,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -18,30 +21,50 @@ import javax.crypto.spec.SecretKeySpec;
  * per-connection key for authenticating every frame.
  *
  * <pre>
- * dialer   -> listener : magic, version, cluster id, dialer id, listener id it expects, nonce_d
- * listener -> dialer   : listener id, nonce_l, HMAC(secret, "keel-listener" | ids | nonces)
- * dialer   -> listener : HMAC(secret, "keel-dialer" | ids | nonces)
- * key = HMAC(secret, "keel-session" | ids | nonces)
+ * dialer   -> listener : magic, version, cluster id, dialer id, listener id it expects,
+ *                        ids of the dialer's secrets in order of preference, nonce_d
+ * listener -> dialer   : listener id, chosen secret id, nonce_l,
+ *                        HMAC(secret, "keel-listener" | transcript)
+ * dialer   -> listener : HMAC(secret, "keel-dialer" | transcript)
+ * key = HMAC(secret, "keel-session" | transcript)
+ * transcript = cluster id | ids | offered secret ids | chosen secret id | nonces
  * </pre>
  *
  * Each side proves it knows the secret over the other side's fresh nonce, so a recorded handshake
  * cannot be replayed, and the distinct labels stop one side's proof from being reflected back as
  * the other's. Traffic is authenticated, not encrypted.
+ *
+ * <p>A node holds one or two secrets: its current one and, while the cluster secret is being
+ * rotated, the next one. The dialer offers the ids of both, current first, and the listener picks
+ * the first one it also holds, so two nodes talk as long as they share either secret. A secret's id
+ * is a truncated HMAC of a fixed label under the secret, which tells nothing about the secret that
+ * the proofs do not already. The offered and chosen ids are part of the transcript, so a party in
+ * the middle cannot strip the preferred secret without breaking both proofs.
  */
 final class Handshake {
   static final int MAGIC = 0x4b45454c; // "KEEL"
-  static final int VERSION = 1;
+  static final int VERSION = 2;
   static final int NONCE_BYTES = 32;
+  static final int SECRET_ID_BYTES = 8;
+  static final int MAX_SECRETS = 2;
+  static final int MIN_SECRET_BYTES = 16;
   static final int MAX_HANDSHAKE_BYTES = 512;
 
   /** The result of a successful handshake: who is on the other end and the frame key. */
   static final class Session {
     private final String peerId;
     private final byte[] key;
+    private final int secretIndex;
 
-    Session(String peerId, byte[] key) {
+    Session(String peerId, byte[] key, int secretIndex) {
       this.peerId = peerId;
       this.key = key;
+      this.secretIndex = secretIndex;
+    }
+
+    /** Which of this node's secrets keys the session: 0 for the current one, 1 for the next. */
+    int secretIndex() {
+      return secretIndex;
     }
 
     String peerId() {
@@ -65,36 +88,75 @@ final class Handshake {
       String expectedPeer,
       byte[] secret)
       throws IOException {
+    return dial(in, out, clusterId, selfId, expectedPeer, List.of(secret));
+  }
+
+  /**
+   * Dials with {@code secrets}, the current one first and then the next one during a rotation, and
+   * returns the session keyed by the first of them the listener also holds.
+   */
+  static Session dial(
+      DataInputStream in,
+      DataOutputStream out,
+      String clusterId,
+      String selfId,
+      String expectedPeer,
+      List<byte[]> secrets)
+      throws IOException {
+    checkSecrets(secrets);
     byte[] nonceD = nonce();
-    writeFrame(
-        out,
+    List<byte[]> offered = ids(secrets);
+    ByteWriter hello =
         new ByteWriter()
             .writeInt(MAGIC)
             .writeByte(VERSION)
             .writeString(clusterId)
             .writeString(selfId)
             .writeString(expectedPeer)
-            .writeRaw(nonceD)
-            .toByteArray());
+            .writeByte(offered.size());
+    offered.forEach(hello::writeRaw);
+    writeFrame(out, hello.writeRaw(nonceD).toByteArray());
     ByteReader r = new ByteReader(readFrame(in));
     String peer = r.readString(64);
+    byte[] chosen = readRaw(r, SECRET_ID_BYTES);
     byte[] nonceL = readRaw(r, NONCE_BYTES);
     byte[] proof = readRaw(r, 32);
     r.expectEnd();
     if (!peer.equals(expectedPeer)) {
       throw new AuthenticationException("expected " + expectedPeer + " but reached " + peer);
     }
-    byte[] transcript = transcript(clusterId, selfId, peer, nonceD, nonceL);
+    int index = indexOf(offered, chosen);
+    if (index < 0) {
+      throw new AuthenticationException(
+          "listener " + peer + " chose a secret that was not offered");
+    }
+    byte[] secret = secrets.get(index);
+    byte[] transcript = transcript(clusterId, selfId, peer, offered, chosen, nonceD, nonceL);
     if (!MessageDigest.isEqual(proof, hmac(secret, "keel-listener", transcript))) {
       throw new AuthenticationException("listener " + peer + " does not know the cluster secret");
     }
     writeFrame(out, hmac(secret, "keel-dialer", transcript));
-    return new Session(peer, hmac(secret, "keel-session", transcript));
+    return new Session(peer, hmac(secret, "keel-session", transcript), index);
   }
 
   static Session accept(
       DataInputStream in, DataOutputStream out, String clusterId, String selfId, byte[] secret)
       throws IOException {
+    return accept(in, out, clusterId, selfId, List.of(secret));
+  }
+
+  /**
+   * Accepts a dialer that offers any of {@code secrets}; the first secret in the dialer's order of
+   * preference that this node holds keys the session.
+   */
+  static Session accept(
+      DataInputStream in,
+      DataOutputStream out,
+      String clusterId,
+      String selfId,
+      List<byte[]> secrets)
+      throws IOException {
+    checkSecrets(secrets);
     ByteReader r = new ByteReader(readFrame(in));
     if (r.readInt() != MAGIC) {
       throw new AuthenticationException("not a keel peer");
@@ -106,6 +168,14 @@ final class Handshake {
     String cluster = r.readString(64);
     String dialer = r.readString(64);
     String target = r.readString(64);
+    int count = r.readByte();
+    if (count < 1 || count > MAX_SECRETS) {
+      throw new AuthenticationException("peer offered " + count + " secrets");
+    }
+    List<byte[]> offered = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      offered.add(readRaw(r, SECRET_ID_BYTES));
+    }
     byte[] nonceD = readRaw(r, NONCE_BYTES);
     r.expectEnd();
     if (!cluster.equals(clusterId)) {
@@ -119,12 +189,28 @@ final class Handshake {
     } catch (IllegalArgumentException e) {
       throw new AuthenticationException("bad peer id");
     }
+    List<byte[]> held = ids(secrets);
+    byte[] secret = null;
+    byte[] chosen = null;
+    int index = -1;
+    for (byte[] id : offered) {
+      index = indexOf(held, id);
+      if (index >= 0) {
+        secret = secrets.get(index);
+        chosen = id;
+        break;
+      }
+    }
+    if (secret == null) {
+      throw new AuthenticationException("peer " + dialer + " shares no cluster secret");
+    }
     byte[] nonceL = nonce();
-    byte[] transcript = transcript(clusterId, dialer, selfId, nonceD, nonceL);
+    byte[] transcript = transcript(clusterId, dialer, selfId, offered, chosen, nonceD, nonceL);
     writeFrame(
         out,
         new ByteWriter()
             .writeString(selfId)
+            .writeRaw(chosen)
             .writeRaw(nonceL)
             .writeRaw(hmac(secret, "keel-listener", transcript))
             .toByteArray());
@@ -132,18 +218,68 @@ final class Handshake {
     if (!MessageDigest.isEqual(proof, hmac(secret, "keel-dialer", transcript))) {
       throw new AuthenticationException("peer " + dialer + " does not know the cluster secret");
     }
-    return new Session(dialer, hmac(secret, "keel-session", transcript));
+    return new Session(dialer, hmac(secret, "keel-session", transcript), index);
+  }
+
+  /**
+   * Checks a node's secrets: one or two, each at least {@value #MIN_SECRET_BYTES} bytes, and not
+   * the same secret twice.
+   *
+   * @throws IllegalArgumentException if they are unusable
+   */
+  static void checkSecrets(List<byte[]> secrets) {
+    if (secrets.isEmpty() || secrets.size() > MAX_SECRETS) {
+      throw new IllegalArgumentException("a node holds one or two cluster secrets");
+    }
+    for (byte[] s : secrets) {
+      if (s.length < MIN_SECRET_BYTES) {
+        throw new IllegalArgumentException(
+            "the cluster secret must be at least " + MIN_SECRET_BYTES + " bytes");
+      }
+    }
+    if (secrets.size() == 2 && MessageDigest.isEqual(secrets.get(0), secrets.get(1))) {
+      throw new IllegalArgumentException("the next cluster secret is the same as the current one");
+    }
+  }
+
+  /** The public id of a secret: the first bytes of an HMAC of a fixed label under it. */
+  static byte[] secretId(byte[] secret) {
+    return Arrays.copyOf(hmac(secret, "keel-secret-id", new byte[0]), SECRET_ID_BYTES);
+  }
+
+  private static List<byte[]> ids(List<byte[]> secrets) {
+    List<byte[]> ids = new ArrayList<>(secrets.size());
+    for (byte[] s : secrets) {
+      ids.add(secretId(s));
+    }
+    return ids;
+  }
+
+  private static int indexOf(List<byte[]> ids, byte[] id) {
+    for (int i = 0; i < ids.size(); i++) {
+      if (MessageDigest.isEqual(ids.get(i), id)) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private static byte[] transcript(
-      String cluster, String dialer, String listener, byte[] nonceD, byte[] nonceL) {
-    return new ByteWriter()
-        .writeString(cluster)
-        .writeString(dialer)
-        .writeString(listener)
-        .writeRaw(nonceD)
-        .writeRaw(nonceL)
-        .toByteArray();
+      String cluster,
+      String dialer,
+      String listener,
+      List<byte[]> offered,
+      byte[] chosen,
+      byte[] nonceD,
+      byte[] nonceL) {
+    ByteWriter w =
+        new ByteWriter()
+            .writeString(cluster)
+            .writeString(dialer)
+            .writeString(listener)
+            .writeByte(offered.size());
+    offered.forEach(w::writeRaw);
+    return w.writeRaw(chosen).writeRaw(nonceD).writeRaw(nonceL).toByteArray();
   }
 
   private static byte[] nonce() {

@@ -342,6 +342,164 @@ class PeerTransportTest {
                 PeerTransport.Options.DEFAULTS));
   }
 
+  static final byte[] NEXT = "the next secret, also long".getBytes(StandardCharsets.UTF_8);
+
+  PeerTransport transport(String id, List<byte[]> secrets, List<Message> inbox) throws IOException {
+    PeerTransport t =
+        new PeerTransport(
+            id,
+            "c1",
+            secrets,
+            ANY,
+            p -> Optional.ofNullable(addresses.get(p)),
+            inbox::add,
+            PeerTransport.Options.DEFAULTS,
+            Optional.empty());
+    t.start();
+    addresses.put(id, new InetSocketAddress(LOOPBACK, t.port()));
+    open.add(t);
+    return t;
+  }
+
+  /** Sends a vote each way and waits until both arrive. */
+  static void exchange(
+      PeerTransport x,
+      String xId,
+      List<Message> xIn,
+      PeerTransport y,
+      String yId,
+      List<Message> yIn)
+      throws InterruptedException {
+    int xBefore = xIn.size();
+    int yBefore = yIn.size();
+    x.send(vote(xId, yId, 1));
+    y.send(vote(yId, xId, 1));
+    await(() -> xIn.size() > xBefore && yIn.size() > yBefore, xId + " <-> " + yId);
+  }
+
+  @Test
+  void nodesTalkWhileTheyShareTheCurrentOrTheNextSecret() throws Exception {
+    // A rotation from SECRET to NEXT, node by node: first every node also accepts NEXT, then
+    // every node drops SECRET. Any two nodes in neighbouring stages share a secret.
+    List<Message> oldIn = new CopyOnWriteArrayList<>();
+    List<Message> bothIn = new CopyOnWriteArrayList<>();
+    List<Message> newIn = new CopyOnWriteArrayList<>();
+    PeerTransport old = transport("a", List.of(SECRET), oldIn);
+    PeerTransport both = transport("b", List.of(SECRET, NEXT), bothIn);
+    PeerTransport fresh = transport("c", List.of(NEXT), newIn);
+
+    // Old and both agree on the current secret, which both prefers: no session uses NEXT.
+    exchange(old, "a", oldIn, both, "b", bothIn);
+    assertEquals(0, both.nextSecretSessionCount());
+    assertEquals(0, old.nextSecretSessionCount());
+
+    // A node that has moved to NEXT reaches one that holds both, in each direction, keyed by
+    // the second secret of the node that holds both.
+    exchange(fresh, "c", newIn, both, "b", bothIn);
+    assertEquals(2, both.nextSecretSessionCount(), "one dial and one accept used NEXT");
+    assertEquals(0, fresh.nextSecretSessionCount(), "NEXT is the only secret c holds");
+
+    // Nodes two stages apart share nothing and are refused in both directions.
+    old.send(vote("a", "c", 2));
+    fresh.send(vote("c", "a", 2));
+    await(
+        () -> old.rejectedCount() >= 1 && fresh.rejectedCount() >= 1,
+        "refusal both ways between a and c");
+    Thread.sleep(200);
+    assertTrue(oldIn.stream().noneMatch(m -> m.from().equals("c")));
+    assertTrue(newIn.stream().noneMatch(m -> m.from().equals("a")));
+  }
+
+  @Test
+  void aNodeHoldsOneOrTwoDistinctLongSecrets() {
+    for (List<byte[]> bad :
+        List.of(
+            List.<byte[]>of(),
+            List.of(SECRET, NEXT, "a third secret of length".getBytes(StandardCharsets.UTF_8)),
+            List.of(SECRET, new byte[8]),
+            List.of(SECRET, SECRET.clone()))) {
+      assertThrows(IllegalArgumentException.class, () -> transport("a", bad, List.of()));
+    }
+    assertEquals(8, Handshake.secretId(SECRET).length);
+    assertFalse(
+        java.util.Arrays.equals(Handshake.secretId(SECRET), Handshake.secretId(NEXT)),
+        "different secrets have different ids");
+  }
+
+  @Test
+  void aListenerMustPickASecretTheDialerOffered() throws Exception {
+    // A fake listener answers with the id of a secret the dialer never offered.
+    try (java.net.ServerSocket server = new java.net.ServerSocket(0, 1, LOOPBACK)) {
+      Thread fake =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try (Socket s = server.accept()) {
+                      DataInputStream in = new DataInputStream(s.getInputStream());
+                      in.readFully(new byte[in.readInt()]);
+                      byte[] reply =
+                          new io.github.laiwf94.keel.codec.ByteWriter()
+                              .writeString("b")
+                              .writeRaw(Handshake.secretId(NEXT))
+                              .writeRaw(new byte[Handshake.NONCE_BYTES])
+                              .writeRaw(new byte[32])
+                              .toByteArray();
+                      DataOutputStream out = new DataOutputStream(s.getOutputStream());
+                      out.writeInt(reply.length);
+                      out.write(reply);
+                      out.flush();
+                      in.read();
+                    } catch (IOException ignored) {
+                      // The dialer hangs up, as it should.
+                    }
+                  });
+      try (Socket s = new Socket(LOOPBACK, server.getLocalPort())) {
+        IOException e =
+            assertThrows(
+                IOException.class,
+                () ->
+                    Handshake.dial(
+                        new DataInputStream(s.getInputStream()),
+                        new DataOutputStream(s.getOutputStream()),
+                        "c1",
+                        "a",
+                        "b",
+                        List.of(SECRET)));
+        assertTrue(e.getMessage().contains("not offered"), e.getMessage());
+      }
+      fake.join();
+    }
+  }
+
+  @Test
+  void aDialerMustOfferOneOrTwoSecrets() throws Exception {
+    PeerTransport b = transport("b", "c1", SECRET, List.of());
+    for (int count : new int[] {0, 3}) {
+      long before = b.rejectedCount();
+      try (Socket s = new Socket(LOOPBACK, b.port())) {
+        io.github.laiwf94.keel.codec.ByteWriter hello =
+            new io.github.laiwf94.keel.codec.ByteWriter()
+                .writeInt(Handshake.MAGIC)
+                .writeByte(Handshake.VERSION)
+                .writeString("c1")
+                .writeString("a")
+                .writeString("b")
+                .writeByte(count);
+        for (int i = 0; i < count; i++) {
+          hello.writeRaw(Handshake.secretId(SECRET));
+        }
+        byte[] frame = hello.writeRaw(new byte[Handshake.NONCE_BYTES]).toByteArray();
+        DataOutputStream out = new DataOutputStream(s.getOutputStream());
+        out.writeInt(frame.length);
+        out.write(frame);
+        out.flush();
+        // The listener hangs up without answering.
+        assertEquals(-1, s.getInputStream().read());
+      }
+      await(() -> b.rejectedCount() > before, count + " offered secrets refused");
+    }
+  }
+
   @Test
   void tlsPeersExchangeMessagesInBothDirections() throws Exception {
     List<Message> aIn = new CopyOnWriteArrayList<>();

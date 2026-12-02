@@ -38,6 +38,8 @@ java -jar build/libs/keel-0.1.0.jar status --tls-ca ca.crt
 curl --cacert ca.crt https://localhost:8081/v1/kv/greeting
 ```
 
+To change the cluster secret without downtime, restart the nodes one at a time with `--next-secret "$NEW"` (or `--next-secret-file`) added, then restart them one at a time again with `--secret "$NEW"` and no next secret. A node accepts peers that know either of its secrets, so the cluster keeps serving throughout; `keel_peer_next_secret_handshakes_total` on `/metrics` counts the connections that needed the next secret.
+
 Every flag can also be set as an environment variable, for example `KEEL_ID` for `--id`. Each member is `id@peer-address@client-address`; the client address is what followers put in their redirects, so it must be reachable by clients.
 
 ## Talking to it over HTTP

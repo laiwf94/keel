@@ -45,6 +45,9 @@ final class LocalCluster implements AutoCloseable {
   /** Per node: the certificate files the client API serves HTTPS with; plain HTTP otherwise. */
   final Map<String, Tls.Files> httpTls = new java.util.HashMap<>();
 
+  /** Per node: its current and next cluster secrets, when they differ from {@link #SECRET}. */
+  final Map<String, List<String>> secrets = new java.util.HashMap<>();
+
   // How often nodes check their TLS files for changes.
   Duration tlsReloadInterval = Duration.ofMillis(100);
 
@@ -106,7 +109,8 @@ final class LocalCluster implements AutoCloseable {
         new InetSocketAddress(LOOPBACK, p[1]),
         initial,
         "test",
-        SECRET,
+        secrets.getOrDefault(id, List.of(SECRET)).get(0),
+        secrets.getOrDefault(id, List.of(SECRET)).stream().skip(1).findFirst(),
         Optional.ofNullable(peerTls.get(id)),
         Optional.ofNullable(httpTls.get(id)),
         tlsReloadInterval,

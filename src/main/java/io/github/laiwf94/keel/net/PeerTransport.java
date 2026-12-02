@@ -72,7 +72,7 @@ public final class PeerTransport implements AutoCloseable {
 
   private final String selfId;
   private final String clusterId;
-  private final byte[] secret;
+  private final List<byte[]> secrets;
   private final Options opts;
   private final Optional<Tls> tls;
   private final Function<String, Optional<InetSocketAddress>> resolver;
@@ -88,6 +88,7 @@ public final class PeerTransport implements AutoCloseable {
   final AtomicLong dropped = new AtomicLong();
   final AtomicLong received = new AtomicLong();
   final AtomicLong rejected = new AtomicLong();
+  final AtomicLong nextSecretSessions = new AtomicLong();
 
   /**
    * Binds the peer port. Call {@link #start()} to begin accepting connections.
@@ -122,12 +123,31 @@ public final class PeerTransport implements AutoCloseable {
       Options opts,
       Optional<Tls> tls)
       throws IOException {
-    if (secret.length < 16) {
-      throw new IllegalArgumentException("the cluster secret must be at least 16 bytes");
-    }
+    this(selfId, clusterId, List.of(secret), bind, resolver, inbound, opts, tls);
+  }
+
+  /**
+   * As above, with the cluster secrets this node holds: its current secret first and, while the
+   * cluster secret is being rotated, the next one. Connections are dialed offering both, current
+   * first, and two nodes talk as long as they hold one secret in common.
+   *
+   * @throws IllegalArgumentException unless there are one or two distinct secrets of at least 16
+   *     bytes each
+   */
+  public PeerTransport(
+      String selfId,
+      String clusterId,
+      List<byte[]> secrets,
+      InetSocketAddress bind,
+      Function<String, Optional<InetSocketAddress>> resolver,
+      Consumer<Message> inbound,
+      Options opts,
+      Optional<Tls> tls)
+      throws IOException {
+    Handshake.checkSecrets(secrets);
     this.selfId = Member.validateId(selfId);
     this.clusterId = clusterId;
-    this.secret = secret.clone();
+    this.secrets = secrets.stream().map(byte[]::clone).toList();
     this.resolver = resolver;
     this.inbound = inbound;
     this.opts = opts;
@@ -161,6 +181,14 @@ public final class PeerTransport implements AutoCloseable {
   /** Connections or frames refused: failed handshakes, bad tags, malformed or misaddressed. */
   public long rejectedCount() {
     return rejected.get();
+  }
+
+  /**
+   * Handshakes in either direction that were keyed by this node's next secret: the peer did not
+   * hold its current one. During a rotation this shows which nodes still have to move.
+   */
+  public long nextSecretSessionCount() {
+    return nextSecretSessions.get();
   }
 
   /** Queues a message for its peer. Never blocks; drops the message if the queue is full. */
@@ -215,7 +243,8 @@ public final class PeerTransport implements AutoCloseable {
       }
       DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
       DataOutputStream out = new DataOutputStream(s.getOutputStream());
-      Handshake.Session session = Handshake.accept(in, out, clusterId, selfId, secret);
+      Handshake.Session session = Handshake.accept(in, out, clusterId, selfId, secrets);
+      countSecret(session);
       s.setSoTimeout((int) opts.idleTimeout().toMillis());
       FrameReader frames = new FrameReader(in, session.key(), opts.maxFrameBytes());
       while (!closed) {
@@ -236,6 +265,12 @@ public final class PeerTransport implements AutoCloseable {
         inboundSockets.remove(raw);
       }
       inboundSlots.release();
+    }
+  }
+
+  private void countSecret(Handshake.Session session) {
+    if (session.secretIndex() > 0) {
+      nextSecretSessions.incrementAndGet();
     }
   }
 
@@ -367,7 +402,8 @@ public final class PeerTransport implements AutoCloseable {
         DataInputStream in = new DataInputStream(stream.getInputStream());
         DataOutputStream out =
             new DataOutputStream(new BufferedOutputStream(stream.getOutputStream(), 65536));
-        Handshake.Session session = Handshake.dial(in, out, clusterId, selfId, id, secret);
+        Handshake.Session session = Handshake.dial(in, out, clusterId, selfId, id, secrets);
+        countSecret(session);
         socket = s;
         writer = new FrameWriter(out, session.key());
         return writer;

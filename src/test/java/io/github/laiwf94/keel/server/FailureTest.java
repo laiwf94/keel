@@ -57,6 +57,8 @@ class FailureTest {
   /** Writers that record every acknowledged write, for checking durability afterwards. */
   static final class Writers {
     final Map<String, String> acked = new ConcurrentHashMap<>();
+    // Writes that ended in an error or an unknown outcome, for tests that allow none.
+    final List<String> failures = new java.util.concurrent.CopyOnWriteArrayList<>();
     final AtomicBoolean stop = new AtomicBoolean();
     final List<Thread> threads = new ArrayList<>();
 
@@ -81,6 +83,7 @@ class FailureTest {
                             acked.put(key, value);
                           } catch (KeelException e) {
                             // Unknown or refused: not acknowledged, so not promised.
+                            failures.add(key + ": " + e);
                           }
                         }
                       } catch (KeelException | InterruptedException e) {
@@ -133,6 +136,115 @@ class FailureTest {
       long commit = next.loop().status().commitIndex();
       await(() -> back.loop().status().appliedIndex() >= commit, "catch-up");
       assertEquals(RaftNode.Role.FOLLOWER, back.loop().status().role());
+    }
+  }
+
+  /** A counter or gauge from a node's {@code /metrics}. */
+  static long metric(LocalCluster c, String id, String name) throws Exception {
+    try (HttpClient http = HttpClient.newHttpClient()) {
+      String body =
+          http.send(
+                  HttpRequest.newBuilder(URI.create(c.url(id) + "/metrics")).build(),
+                  HttpResponse.BodyHandlers.ofString())
+              .body();
+      java.util.regex.Matcher m =
+          java.util.regex.Pattern.compile("(?m)^" + name + " (\\d+)$").matcher(body);
+      assertTrue(m.find(), name + " missing from " + body);
+      return Long.parseLong(m.group(1));
+    }
+  }
+
+  /**
+   * Stops {@code id} gracefully, as a rolling restart would, and starts it again holding {@code
+   * secrets}. Returns once it has caught up with the leader and has sent a message back over a
+   * connection it authenticated, so the next node can go down without costing the quorum.
+   */
+  static KeelServer restartWithSecrets(LocalCluster c, String id, List<String> secrets)
+      throws Exception {
+    c.shutdown(id);
+    c.secrets.put(id, secrets);
+    KeelServer s = c.start(id);
+    long commit = c.awaitLeader().loop().status().commitIndex();
+    await(
+        () -> {
+          try {
+            return s.loop().status().appliedIndex() >= commit
+                && metric(c, id, "keel_peer_sent_total") > 0;
+          } catch (Exception e) {
+            return false;
+          }
+        },
+        id + " to catch up holding " + secrets.size() + " secret(s)");
+    return s;
+  }
+
+  @Test
+  void theClusterSecretRotatesNodeByNodeUnderLoadWithoutAFailedWrite() throws Exception {
+    String next = "the next cluster secret, rotated in";
+    try (LocalCluster c = new LocalCluster(tmp, 3).startAll()) {
+      c.awaitLeader();
+      List<String> ids = List.copyOf(c.ports.keySet());
+      Writers w = new Writers(c, 4);
+      Thread.sleep(500);
+      // Stage one: each node in turn restarts holding the next secret as well as the current one.
+      // Everyone still prefers the current secret, so no handshake needs the next one yet.
+      for (String id : ids) {
+        restartWithSecrets(c, id, List.of(LocalCluster.SECRET, next));
+      }
+      for (String id : ids) {
+        assertEquals(0, metric(c, id, "keel_peer_next_secret_handshakes_total"), id);
+      }
+      // Stage two: each node in turn drops the old secret. The first to do so is reached by the
+      // leader with its second secret, and the metric shows it. (Followers do not talk to each
+      // other, so only the leader is sure to have dialed or been dialed.)
+      int writesBefore = w.acked.size();
+      restartWithSecrets(c, ids.get(0), List.of(next));
+      await(
+          () -> {
+            try {
+              long sum = 0;
+              for (String id : ids.subList(1, ids.size())) {
+                sum += metric(c, id, "keel_peer_next_secret_handshakes_total");
+              }
+              return sum > 0;
+            } catch (Exception e) {
+              return false;
+            }
+          },
+          "a peer to reach " + ids.get(0) + " with the next secret");
+      for (String id : ids.subList(1, ids.size())) {
+        restartWithSecrets(c, id, List.of(next));
+      }
+      Thread.sleep(500);
+      w.close();
+      assertEquals(List.of(), w.failures, "writes failed during the rotation");
+      assertTrue(w.acked.size() > writesBefore, "no progress while the old secret was dropped");
+      verifyAll(c, w.acked);
+
+      // A node that comes back with only the old secret is refused by both peers and falls
+      // behind; given the new secret, it catches up.
+      String current = c.leaderId();
+      String stale = ids.stream().filter(id -> !id.equals(current)).findFirst().get();
+      c.shutdown(stale);
+      c.secrets.put(stale, List.of(LocalCluster.SECRET));
+      KeelServer refused = c.start(stale);
+      String leader = c.leaderId();
+      long rejectedBefore = metric(c, leader, "keel_peer_rejected_total");
+      try (KeelClient k = client(c)) {
+        k.put("after-rotation", "x".getBytes(StandardCharsets.UTF_8));
+      }
+      long commit = c.servers.get(leader).loop().status().commitIndex();
+      await(
+          () -> {
+            try {
+              return metric(c, leader, "keel_peer_rejected_total") > rejectedBefore;
+            } catch (Exception e) {
+              return false;
+            }
+          },
+          "the leader to refuse " + stale);
+      assertTrue(refused.loop().status().appliedIndex() < commit, "a stale node caught up");
+      restartWithSecrets(c, stale, List.of(next));
     }
   }
 

@@ -32,6 +32,8 @@ public final class KeelServer implements AutoCloseable {
    * @param initial the cluster's first configuration, identical on every founding node; {@link
    *     Configuration#EMPTY} for a node that will be added to a running cluster
    * @param secret shared by all nodes; peers prove they know it before any message is accepted
+   * @param nextSecret the secret the cluster is rotating to, if a rotation is under way. The node
+   *     accepts peers that know either secret and prefers the current one.
    * @param peerTls the certificate, key and CA for mutual TLS between peers; empty for plain TCP
    * @param httpTls the certificate and key the client API presents over HTTPS; empty for plain
    *     HTTP. Its CA file is not used: clients are not asked for certificates.
@@ -46,6 +48,7 @@ public final class KeelServer implements AutoCloseable {
       Configuration initial,
       String clusterId,
       String secret,
+      Optional<String> nextSecret,
       Optional<Tls.Files> peerTls,
       Optional<Tls.Files> httpTls,
       Duration tlsReloadInterval,
@@ -93,6 +96,14 @@ public final class KeelServer implements AutoCloseable {
    */
   static Duration handoffTimeout(RaftOptions raft, NodeLoop.Settings loop) {
     return Duration.ofMillis(4L * raft.electionTicks() * loop.tickMs());
+  }
+
+  /** The node's cluster secrets as bytes: the current one, then the next one if there is one. */
+  static List<byte[]> secrets(Config c) {
+    List<byte[]> secrets = new ArrayList<>(2);
+    secrets.add(c.secret().getBytes(StandardCharsets.UTF_8));
+    c.nextSecret().ifPresent(n -> secrets.add(n.getBytes(StandardCharsets.UTF_8)));
+    return secrets;
   }
 
   /** Opens storage, binds both ports and starts serving. */
@@ -143,7 +154,7 @@ public final class KeelServer implements AutoCloseable {
           new PeerTransport(
               c.id(),
               c.clusterId(),
-              c.secret().getBytes(StandardCharsets.UTF_8),
+              secrets(c),
               c.peerBind(),
               peer ->
                   loopRef.get().status().config().member(peer).map(m -> address(m.peerAddress())),
@@ -158,6 +169,10 @@ public final class KeelServer implements AutoCloseable {
           "keel_peer_received_total", "Messages received from peers.", t::receivedCount);
       metrics.counter(
           "keel_peer_rejected_total", "Peer connections or frames refused.", t::rejectedCount);
+      metrics.counter(
+          "keel_peer_next_secret_handshakes_total",
+          "Peer handshakes keyed by the next cluster secret because the peer lacked the current one.",
+          t::nextSecretSessionCount);
       KvMachine kv = new KvMachine(c.sessionTimeoutMs(), c.maxSessions());
       loop =
           new NodeLoop(
