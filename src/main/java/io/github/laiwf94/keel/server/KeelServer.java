@@ -115,27 +115,40 @@ public final class KeelServer implements AutoCloseable {
   }
 
   /**
-   * Checks the data directory against the configured cluster id and binds a new one: to the
-   * configured id, or on a founding node to the id generated from the cluster name, the initial
-   * configuration and the current secret. A node that joins with neither stays unbound until its
-   * first peer handshake, which stores the peer's id here.
+   * The node's cluster id: the one in the data directory, else the configured one, else on a
+   * founding node the one generated from the cluster name, the initial configuration and the
+   * current secret. A node that joins with none of these is unbound until its first peer handshake,
+   * which stores the peer's id in the directory.
+   *
+   * <p>A configured id is checked against the directory here, and bound to an empty directory. A
+   * generated id is only returned: {@link #storeGenerated} stores it once the node has bound its
+   * ports, so a first start that fails, say on a port in use, leaves no id behind that the next
+   * start, perhaps with corrected members, would be stuck with.
    *
    * @throws FileStorage.ClusterMismatchException if the directory belongs to another cluster
    */
-  static ClusterId bindCluster(Config c, FileStorage storage) {
+  static ClusterId clusterId(Config c, FileStorage storage) {
     c.clusterId().ifPresent(storage::bindCluster);
-    if (storage.clusterId().isEmpty() && !c.initial().isEmpty()) {
-      storage.bindCluster(ClusterId.derive(c.clusterName(), c.initial(), secrets(c).get(0)));
+    Optional<String> id = storage.clusterId();
+    if (id.isEmpty() && !c.initial().isEmpty()) {
+      id = Optional.of(ClusterId.derive(c.clusterName(), c.initial(), secrets(c).get(0)));
     }
     return ClusterId.of(
-        storage.clusterId(),
-        id -> {
+        id,
+        adopted -> {
           try {
-            storage.bindCluster(id);
+            storage.bindCluster(adopted);
           } catch (StorageException e) {
             throw new IOException(e.getMessage(), e);
           }
         });
+  }
+
+  /** Stores a generated cluster id in a directory that has none; see {@link #clusterId}. */
+  static void storeGenerated(ClusterId cluster, FileStorage storage) {
+    if (storage.clusterId().isEmpty()) {
+      cluster.get().ifPresent(storage::bindCluster);
+    }
   }
 
   /** Opens storage, binds both ports and starts serving. */
@@ -180,7 +193,7 @@ public final class KeelServer implements AutoCloseable {
     FileStorage storage = new FileStorage(c.dataDir());
     ClusterId cluster;
     try {
-      cluster = bindCluster(c, storage);
+      cluster = clusterId(c, storage);
     } catch (RuntimeException e) {
       storage.close();
       throw e;
@@ -249,6 +262,8 @@ public final class KeelServer implements AutoCloseable {
       if (storage.tornBytesDropped() > 0) {
         log.warn("torn_tail", "bytes_dropped", storage.tornBytesDropped());
       }
+      // Both ports are bound and nothing has been sent or accepted yet.
+      storeGenerated(cluster, storage);
       transport.start();
       loop.start();
       http.start();

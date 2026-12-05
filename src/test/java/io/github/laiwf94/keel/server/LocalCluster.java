@@ -70,7 +70,8 @@ final class LocalCluster implements AutoCloseable {
 
   /**
    * Picks free ports for every node. A port found free can be taken by another process before a
-   * server binds it, so {@link #startAll()} picks again and retries when a bind fails.
+   * server binds it, so {@link #startAll()} picks again, wipes the nodes that had started, and
+   * retries when a bind fails.
    */
   private void assignPorts(int n) throws IOException {
     proxies.values().forEach(PartitionProxy::close);
@@ -151,10 +152,27 @@ final class LocalCluster implements AutoCloseable {
         if (attempt == 3) {
           throw e;
         }
+        // The nodes that got as far as opening their directories bootstrapped a cluster on the
+        // old ports, with a cluster id generated from the old member list, the one that failed
+        // to bind included; wipe them all so they found the new cluster afresh.
         for (String id : new ArrayList<>(servers.keySet())) {
           stop(id);
         }
+        for (String id : ports.keySet()) {
+          deleteTree(root.resolve(id));
+        }
         assignPorts(ports.size());
+      }
+    }
+  }
+
+  private static void deleteTree(Path dir) throws IOException {
+    if (!java.nio.file.Files.exists(dir)) {
+      return;
+    }
+    try (java.util.stream.Stream<Path> files = java.nio.file.Files.walk(dir)) {
+      for (Path f : files.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        java.nio.file.Files.delete(f);
       }
     }
   }

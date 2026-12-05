@@ -120,6 +120,51 @@ class ClusterIdentityTest {
   }
 
   @Test
+  void aStartThatRetriesOnNewPortsStillGivesEveryNodeTheSameId() throws Exception {
+    try (LocalCluster c = new LocalCluster(tmp, 3)) {
+      // n2's peer port is taken, so n1 starts, n2 fails to bind, and the cluster starts again on
+      // new ports. n1 must not keep the id it generated from the old member list.
+      try (java.net.ServerSocket taken =
+          new java.net.ServerSocket(c.ports.get("n2")[0], 1, LocalCluster.LOOPBACK)) {
+        c.startAll();
+        assertTrue(taken.isBound());
+      }
+      String expected = ClusterId.derive("test", c.config, SECRET);
+      for (KeelServer s : c.servers.values()) {
+        assertEquals(Optional.of(expected), s.transport().clusterId());
+      }
+      // Any two nodes form a quorum: kill the leader and the other two elect one.
+      String old = c.leaderId();
+      c.stop(old);
+      assertNotEquals(old, c.leaderId());
+    }
+  }
+
+  @Test
+  void aFirstStartThatCannotBindItsPortsStoresNoId() throws Exception {
+    try (LocalCluster c = new LocalCluster(tmp, 3)) {
+      try (java.net.ServerSocket taken =
+          new java.net.ServerSocket(c.ports.get("n1")[1], 1, LocalCluster.LOOPBACK)) {
+        assertThrows(java.net.BindException.class, () -> c.start("n1"));
+        assertTrue(taken.isBound());
+      }
+      try (FileStorage s = new FileStorage(c.root.resolve("n1"))) {
+        assertEquals(Optional.empty(), s.clusterId());
+      }
+      // Started again with a corrected member list, it generates the id from that list.
+      c.config =
+          new Configuration(c.config.members().stream().filter(m -> !m.id().equals("n3")).toList());
+      KeelServer n1 = c.start("n1");
+      assertEquals(
+          Optional.of(ClusterId.derive("test", c.config, SECRET)), n1.transport().clusterId());
+      c.stop("n1");
+      try (FileStorage s = new FileStorage(c.root.resolve("n1"))) {
+        assertEquals(Optional.of(ClusterId.derive("test", c.config, SECRET)), s.clusterId());
+      }
+    }
+  }
+
+  @Test
   void aDataDirectoryCopiedFromAnotherClusterIsRefused() throws Exception {
     Path alphaRoot = tmp.resolve("alpha");
     String alphaId;
