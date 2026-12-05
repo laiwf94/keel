@@ -1,5 +1,37 @@
 # Benchmark results
 
+## TLS overhead on the peer and client paths
+
+`TLS=off|peer|client|all bench/run.sh local` starts three nodes as separate JVMs with TLS on neither path, on peer connections only (`--tls-scope peer`), on the client API only (`--tls-scope client`), or on both. The script makes a throwaway CA and one P-256 certificate per node with openssl. With `client` and `all`, the benchmark uses `https://` endpoints and pins that CA. Each client keeps one keep-alive connection per node, so a TLS handshake happens once per connection, not once per request. Peer connections are long-lived in the same way.
+
+### 2026-12-05, Linux x86_64, 4 vCPUs
+
+The machine is the 4-vCPU Xeon VM at 2.10 GHz from the runs below, now with OpenJDK 21.0.13.1. The code is commit f00be54 plus `--tls-scope` and the script changes. Each run uses 16 clients and 100-byte values, warms up for 3 s and measures for 15 s. The four settings ran in turn, three rounds in a row. The table gives the median of the three runs for each cell. No request failed in any run.
+
+```
+                     ops/s                         p50 ms                      p99 ms
+workload       off   peer client    all     off  peer client  all     off  peer client  all
+write         3895   3693   3605   3350    3.30  3.49  3.36  3.55   14.34 15.49 16.64 17.92
+read-lin     10616  10494  11472  10482    1.38  1.39  1.25  1.36    4.67  4.74  4.61  4.99
+read-lease   16081  15951  18520  17756    0.91  0.92  0.78  0.82    2.69  2.66  2.59  2.56
+```
+
+Each setting's three runs, as ops/s for write / read-lin / read-lease:
+
+```
+off     4340/10616/16081   3895/11146/17136   3716/10038/14720
+peer    3693/10494/15951   4118/10804/16746   3034/ 9496/14538
+client  3605/11472/18520   4093/12148/19434   2796/ 9852/15704
+all     3589/10873/18815   3350/10482/16760   3207/10244/17756
+```
+
+What the numbers say:
+
+- **TLS everywhere costs about 14% of write throughput on this machine.** The medians are 3,350 writes/s against 3,895, with p50 latency 0.25 ms higher and p99 latency 3.6 ms higher. Each write crosses TLS three times: the client's request, the leader's AppendEntries to both followers, and the answers. Encrypting peer traffic alone costs about 5% (3,693 writes/s), and encrypting the client API alone about 7% (3,605).
+- **Reads show no cost that rises above the noise.** Reads with TLS on the client API were as fast as reads without it, or faster: 18,520 and 17,756 lease reads/s against 16,081. A read is one short request and one short response on a connection that is already open. AES-GCM on 100-byte bodies costs far less than the HTTP handling around it. Linearizable reads also send one heartbeat round to the followers, and encrypting it with `peer` changed nothing measurable.
+- **The noise is as large as the effect.** One setting ran 2,796 to 4,093 writes/s across its three rounds. The 16 benchmark clients and the three nodes share four vCPUs, and the CPU is saturated, so any extra work, encryption included, takes CPU from the other processes. The write numbers are a rough upper bound on what TLS costs a node with cores to spare. A machine with dedicated CPU sets per process (week 5, `bench/linux/run.sh`) will measure it more precisely.
+- **These are the first Linux numbers for the client API, and they are ten times the earlier ones.** Before #87, every request on Linux waited about 40 ms for a delayed ACK. The same benchmark gave 320 writes/s and 350 lease reads/s with a p50 of 44 ms. With TLS off it now gives 3,895 writes/s and 16,081 lease reads/s.
+
 ## Compaction pause and catch-up for 1, 4 and 16 GiB logs
 
 `./gradlew logBenchmark` runs `bench/LogBench.java` (`io.github.laiwf94.keel.bench.LogBench`) in a JVM with a 256 MiB heap. `-Psizes=1g,4g,16g` picks the sizes, and `-Pdir=/path` picks the directory the data goes in. The largest size needs about twice its size in free disk. Both cases use `FileStorage` in a real directory. Nothing is mocked except the network.

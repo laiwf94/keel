@@ -253,7 +253,16 @@ public final class Main {
         throw new UsageException("--cluster-id: " + e.getMessage());
       }
     }
-    Optional<Tls.Files> peerTls = tlsFiles(a);
+    Optional<Tls.Files> tls = tlsFiles(a);
+    String tlsScope = a.get("tls-scope", "all");
+    if (!List.of("all", "peer", "client").contains(tlsScope)) {
+      throw new UsageException("--tls-scope must be all, peer or client");
+    }
+    if (tls.isEmpty() && a.get("tls-scope").isPresent()) {
+      throw new UsageException("--tls-scope needs --tls-cert, --tls-key and --tls-ca");
+    }
+    Optional<Tls.Files> peerTls = tlsScope.equals("client") ? Optional.empty() : tls;
+    Optional<Tls.Files> httpTls = tlsScope.equals("peer") ? Optional.empty() : tls;
     Duration tlsReloadInterval = a.duration("tls-reload-interval", "1s");
     if (tlsReloadInterval.isNegative()) {
       throw new UsageException("--tls-reload-interval must not be negative");
@@ -287,7 +296,7 @@ public final class Main {
         secret,
         nextSecret,
         peerTls,
-        peerTls,
+        httpTls,
         tlsReloadInterval,
         a.get("client-token"),
         a.get("admin-token"),
@@ -323,7 +332,7 @@ public final class Main {
     // A node that cannot write to disk must stop at once rather than keep talking to peers.
     KeelServer s = KeelServer.start(c, out, () -> Runtime.getRuntime().halt(70));
     // SIGHUP rereads the TLS files at once instead of stopping the JVM, as it would by default.
-    if (c.peerTls().isPresent() && !Signals.onHangup(s::reloadTls)) {
+    if ((c.peerTls().isPresent() || c.httpTls().isPresent()) && !Signals.onHangup(s::reloadTls)) {
       new Log(c.id(), out, java.time.Clock.systemUTC(), c.logLevel())
           .warn("sighup_unavailable", "tls_reload_interval", c.tlsReloadInterval());
     }

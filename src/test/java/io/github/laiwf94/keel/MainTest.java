@@ -278,6 +278,43 @@ class MainTest {
     assertEquals(
         t.peerTls(), t.httpTls(), "the client API serves HTTPS with the node's certificate");
     assertEquals(Duration.ofSeconds(1), t.tlsReloadInterval(), "TLS files are polled every second");
+    Tls.Files files = t.peerTls().orElseThrow();
+    for (String[] scope :
+        new String[][] {{"all", "both"}, {"peer", "peer"}, {"client", "client"}}) {
+      KeelServer.Config s =
+          Main.serverConfig(
+              new Main.Args(
+                  new String[] {
+                    "server",
+                    "--tls-cert",
+                    "n1.crt",
+                    "--tls-key",
+                    "n1.key",
+                    "--tls-ca",
+                    "ca.crt",
+                    "--tls-scope",
+                    scope[0]
+                  },
+                  1,
+                  env));
+      assertEquals(
+          scope[1].equals("client") ? Optional.empty() : Optional.of(files),
+          s.peerTls(),
+          "peers with --tls-scope " + scope[0]);
+      assertEquals(
+          scope[1].equals("peer") ? Optional.empty() : Optional.of(files),
+          s.httpTls(),
+          "the client API with --tls-scope " + scope[0]);
+    }
+    Map<String, String> scopeEnv = new HashMap<>(env);
+    scopeEnv.put("KEEL_TLS_CERT", "n1.crt");
+    scopeEnv.put("KEEL_TLS_KEY", "n1.key");
+    scopeEnv.put("KEEL_TLS_CA", "ca.crt");
+    scopeEnv.put("KEEL_TLS_SCOPE", "peer");
+    KeelServer.Config fromEnv =
+        Main.serverConfig(new Main.Args(new String[] {"server"}, 1, scopeEnv));
+    assertEquals(Optional.of(files), fromEnv.peerTls());
+    assertTrue(fromEnv.httpTls().isEmpty());
     KeelServer.Config sighupOnly =
         Main.serverConfig(
             new Main.Args(new String[] {"server", "--tls-reload-interval", "0s"}, 1, env));
@@ -310,6 +347,8 @@ class MainTest {
           {"--tls-ca", "ca.crt"},
           {"--tls-reload-interval", "-1s"},
           {"--tls-reload-interval", "soon"},
+          {"--tls-scope", "peer"},
+          {"--tls-cert", "n1.crt", "--tls-key", "n1.key", "--tls-ca", "ca.crt", "--tls-scope", "x"},
           {"--cluster-id", "not an id"},
           {"--cluster-id", "x".repeat(65)},
         }) {
