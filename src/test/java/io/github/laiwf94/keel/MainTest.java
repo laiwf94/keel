@@ -184,6 +184,33 @@ class MainTest {
   }
 
   @Test
+  void aServerWhoseDataBelongsToAnotherClusterExitsWithAnError() {
+    Path data = tmp.resolve("bound");
+    try (io.github.laiwf94.keel.storage.FileStorage s =
+        new io.github.laiwf94.keel.storage.FileStorage(data)) {
+      s.bindCluster("other");
+    }
+    Map<String, String> env = new HashMap<>();
+    env.put("KEEL_SECRET", "sixteen bytes at least");
+    env.put("KEEL_PEER_BIND", "127.0.0.1:0");
+    env.put("KEEL_HTTP_BIND", "127.0.0.1:0");
+    assertEquals(
+        1,
+        run(
+            env,
+            "server",
+            "--id",
+            "n1",
+            "--members",
+            "n1@127.0.0.1:7001@127.0.0.1:8081",
+            "--data",
+            data.toString(),
+            "--cluster-id",
+            "mine"));
+    assertTrue(err().contains("belongs to cluster other, not mine"), err());
+  }
+
+  @Test
   void serverConfigFromFlagsAndEnvironment() throws Exception {
     Map<String, String> env = new HashMap<>();
     env.put("KEEL_ID", "n1");
@@ -256,6 +283,16 @@ class MainTest {
             new Main.Args(new String[] {"server", "--tls-reload-interval", "0s"}, 1, env));
     assertTrue(sighupOnly.tlsReloadInterval().isZero());
     assertTrue(c.httpTls().isEmpty());
+    assertEquals("keel", c.clusterName());
+    assertTrue(c.clusterId().isEmpty(), "the id is generated unless pinned");
+    KeelServer.Config pinned =
+        Main.serverConfig(
+            new Main.Args(
+                new String[] {"server", "--cluster-name", "prod", "--cluster-id", "0123abcd"},
+                1,
+                env));
+    assertEquals("prod", pinned.clusterName());
+    assertEquals(Optional.of("0123abcd"), pinned.clusterId());
 
     for (String[] bad :
         new String[][] {
@@ -273,6 +310,8 @@ class MainTest {
           {"--tls-ca", "ca.crt"},
           {"--tls-reload-interval", "-1s"},
           {"--tls-reload-interval", "soon"},
+          {"--cluster-id", "not an id"},
+          {"--cluster-id", "x".repeat(65)},
         }) {
       String[] argv = new String[bad.length + 1];
       argv[0] = "server";

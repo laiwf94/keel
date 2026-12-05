@@ -21,13 +21,13 @@ import javax.crypto.spec.SecretKeySpec;
  * per-connection key for authenticating every frame.
  *
  * <pre>
- * dialer   -> listener : magic, version, cluster id, dialer id, listener id it expects,
- *                        ids of the dialer's secrets in order of preference, nonce_d
- * listener -> dialer   : listener id, chosen secret id, nonce_l,
+ * dialer   -> listener : magic, version, dialer's cluster id, dialer id, listener id it
+ *                        expects, ids of the dialer's secrets in order of preference, nonce_d
+ * listener -> dialer   : listener id, listener's cluster id, chosen secret id, nonce_l,
  *                        HMAC(secret, "keel-listener" | transcript)
  * dialer   -> listener : HMAC(secret, "keel-dialer" | transcript)
  * key = HMAC(secret, "keel-session" | transcript)
- * transcript = cluster id | ids | offered secret ids | chosen secret id | nonces
+ * transcript = cluster ids | node ids | offered secret ids | chosen secret id | nonces
  * </pre>
  *
  * Each side proves it knows the secret over the other side's fresh nonce, so a recorded handshake
@@ -40,10 +40,16 @@ import javax.crypto.spec.SecretKeySpec;
  * is a truncated HMAC of a fixed label under the secret, which tells nothing about the secret that
  * the proofs do not already. The offered and chosen ids are part of the transcript, so a party in
  * the middle cannot strip the preferred secret without breaking both proofs.
+ *
+ * <p>Each side sends its {@linkplain ClusterId cluster id}, or an empty one if it does not know it
+ * yet. If both know theirs and they differ, the listener refuses the dialer before replying and the
+ * dialer refuses a reply from another cluster. A side that does not know its id adopts the other's
+ * once the other has proved it knows the secret, and stores it before it sends or accepts anything
+ * more. The cluster ids are part of the transcript, so they cannot be changed in flight.
  */
 final class Handshake {
   static final int MAGIC = 0x4b45454c; // "KEEL"
-  static final int VERSION = 2;
+  static final int VERSION = 3;
   static final int NONCE_BYTES = 32;
   static final int SECRET_ID_BYTES = 8;
   static final int MAX_SECRETS = 2;
@@ -88,7 +94,7 @@ final class Handshake {
       String expectedPeer,
       byte[] secret)
       throws IOException {
-    return dial(in, out, clusterId, selfId, expectedPeer, List.of(secret));
+    return dial(in, out, ClusterId.of(clusterId), selfId, expectedPeer, List.of(secret));
   }
 
   /**
@@ -98,19 +104,20 @@ final class Handshake {
   static Session dial(
       DataInputStream in,
       DataOutputStream out,
-      String clusterId,
+      ClusterId clusterId,
       String selfId,
       String expectedPeer,
       List<byte[]> secrets)
       throws IOException {
     checkSecrets(secrets);
+    String ownCluster = clusterId.wire();
     byte[] nonceD = nonce();
     List<byte[]> offered = ids(secrets);
     ByteWriter hello =
         new ByteWriter()
             .writeInt(MAGIC)
             .writeByte(VERSION)
-            .writeString(clusterId)
+            .writeString(ownCluster)
             .writeString(selfId)
             .writeString(expectedPeer)
             .writeByte(offered.size());
@@ -118,6 +125,7 @@ final class Handshake {
     writeFrame(out, hello.writeRaw(nonceD).toByteArray());
     ByteReader r = new ByteReader(readFrame(in));
     String peer = r.readString(64);
+    String peerCluster = r.readString(64);
     byte[] chosen = readRaw(r, SECRET_ID_BYTES);
     byte[] nonceL = readRaw(r, NONCE_BYTES);
     byte[] proof = readRaw(r, 32);
@@ -125,16 +133,21 @@ final class Handshake {
     if (!peer.equals(expectedPeer)) {
       throw new AuthenticationException("expected " + expectedPeer + " but reached " + peer);
     }
+    if (!clusterId.compatible(peerCluster)) {
+      throw new ClusterId.ClusterMismatchException(peerCluster, ownCluster);
+    }
     int index = indexOf(offered, chosen);
     if (index < 0) {
       throw new AuthenticationException(
           "listener " + peer + " chose a secret that was not offered");
     }
     byte[] secret = secrets.get(index);
-    byte[] transcript = transcript(clusterId, selfId, peer, offered, chosen, nonceD, nonceL);
+    byte[] transcript =
+        transcript(ownCluster, peerCluster, selfId, peer, offered, chosen, nonceD, nonceL);
     if (!MessageDigest.isEqual(proof, hmac(secret, "keel-listener", transcript))) {
       throw new AuthenticationException("listener " + peer + " does not know the cluster secret");
     }
+    clusterId.adopt(peerCluster);
     writeFrame(out, hmac(secret, "keel-dialer", transcript));
     return new Session(peer, hmac(secret, "keel-session", transcript), index);
   }
@@ -142,7 +155,7 @@ final class Handshake {
   static Session accept(
       DataInputStream in, DataOutputStream out, String clusterId, String selfId, byte[] secret)
       throws IOException {
-    return accept(in, out, clusterId, selfId, List.of(secret));
+    return accept(in, out, ClusterId.of(clusterId), selfId, List.of(secret));
   }
 
   /**
@@ -152,11 +165,12 @@ final class Handshake {
   static Session accept(
       DataInputStream in,
       DataOutputStream out,
-      String clusterId,
+      ClusterId clusterId,
       String selfId,
       List<byte[]> secrets)
       throws IOException {
     checkSecrets(secrets);
+    String ownCluster = clusterId.wire();
     ByteReader r = new ByteReader(readFrame(in));
     if (r.readInt() != MAGIC) {
       throw new AuthenticationException("not a keel peer");
@@ -178,8 +192,8 @@ final class Handshake {
     }
     byte[] nonceD = readRaw(r, NONCE_BYTES);
     r.expectEnd();
-    if (!cluster.equals(clusterId)) {
-      throw new AuthenticationException("peer belongs to cluster " + cluster);
+    if (!clusterId.compatible(cluster)) {
+      throw new ClusterId.ClusterMismatchException(cluster, ownCluster);
     }
     if (!target.equals(selfId)) {
       throw new AuthenticationException("peer expected " + target + ", this is " + selfId);
@@ -205,11 +219,13 @@ final class Handshake {
       throw new AuthenticationException("peer " + dialer + " shares no cluster secret");
     }
     byte[] nonceL = nonce();
-    byte[] transcript = transcript(clusterId, dialer, selfId, offered, chosen, nonceD, nonceL);
+    byte[] transcript =
+        transcript(cluster, ownCluster, dialer, selfId, offered, chosen, nonceD, nonceL);
     writeFrame(
         out,
         new ByteWriter()
             .writeString(selfId)
+            .writeString(ownCluster)
             .writeRaw(chosen)
             .writeRaw(nonceL)
             .writeRaw(hmac(secret, "keel-listener", transcript))
@@ -218,6 +234,7 @@ final class Handshake {
     if (!MessageDigest.isEqual(proof, hmac(secret, "keel-dialer", transcript))) {
       throw new AuthenticationException("peer " + dialer + " does not know the cluster secret");
     }
+    clusterId.adopt(cluster);
     return new Session(dialer, hmac(secret, "keel-session", transcript), index);
   }
 
@@ -265,7 +282,8 @@ final class Handshake {
   }
 
   private static byte[] transcript(
-      String cluster,
+      String dialerCluster,
+      String listenerCluster,
       String dialer,
       String listener,
       List<byte[]> offered,
@@ -274,7 +292,8 @@ final class Handshake {
       byte[] nonceL) {
     ByteWriter w =
         new ByteWriter()
-            .writeString(cluster)
+            .writeString(dialerCluster)
+            .writeString(listenerCluster)
             .writeString(dialer)
             .writeString(listener)
             .writeByte(offered.size());
@@ -324,7 +343,7 @@ final class Handshake {
   }
 
   /** The other side failed authentication or spoke an unexpected protocol. */
-  static final class AuthenticationException extends IOException {
+  static class AuthenticationException extends IOException {
     private static final long serialVersionUID = 1L;
 
     AuthenticationException(String message) {

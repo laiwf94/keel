@@ -2,6 +2,7 @@ package io.github.laiwf94.keel;
 
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
+import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.raft.Configuration;
@@ -9,6 +10,7 @@ import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.server.KeelServer;
 import io.github.laiwf94.keel.server.NodeLoop;
+import io.github.laiwf94.keel.storage.StorageException;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -144,6 +146,10 @@ public final class Main {
       err.println("keel: " + e.getMessage());
       err.print(USAGE);
       return 2;
+    } catch (StorageException e) {
+      // A data directory that is in use, corrupt or bound to another cluster.
+      err.println("keel: " + e.getMessage());
+      return 1;
     } catch (KeelException e) {
       err.println("keel: " + e.getMessage() + (e.outcomeUnknown() ? " (outcome unknown)" : ""));
       return 1;
@@ -239,6 +245,14 @@ public final class Main {
     if (nextSecret.isPresent() && nextSecret.get().equals(secret)) {
       throw new UsageException("--next-secret must differ from --secret");
     }
+    Optional<String> clusterId = a.get("cluster-id");
+    if (clusterId.isPresent()) {
+      try {
+        ClusterId.validate(clusterId.get());
+      } catch (IllegalArgumentException e) {
+        throw new UsageException("--cluster-id: " + e.getMessage());
+      }
+    }
     Optional<Tls.Files> peerTls = tlsFiles(a);
     Duration tlsReloadInterval = a.duration("tls-reload-interval", "1s");
     if (tlsReloadInterval.isNegative()) {
@@ -268,7 +282,8 @@ public final class Main {
         bind(a.get("peer-bind", "0.0.0.0:7000"), "peer-bind"),
         bind(a.get("http-bind", "0.0.0.0:8080"), "http-bind"),
         initial,
-        a.get("cluster-id", "keel"),
+        a.get("cluster-name", "keel"),
+        clusterId,
         secret,
         nextSecret,
         peerTls,

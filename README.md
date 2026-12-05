@@ -40,6 +40,8 @@ curl --cacert ca.crt https://localhost:8081/v1/kv/greeting
 
 To change the cluster secret without downtime, restart the nodes one at a time with `--next-secret "$NEW"` (or `--next-secret-file`) added, then restart them one at a time again with `--secret "$NEW"` and no next secret. A node accepts peers that know either of its secrets, so the cluster keeps serving throughout; `keel_peer_next_secret_handshakes_total` on `/metrics` counts the connections that needed the next secret.
 
+Each cluster has an id, so a data directory copied from another cluster cannot join it. The founding nodes generate it the first time they start, from `--cluster-name` (default `keel`), the member list and the secret, so they agree on it without talking, and each stores it in its data directory; a node started with `--join` takes it from the first peer that contacts it. `GET /v1/status` shows it as `cluster_id`. Nodes of different clusters refuse each other's connections, which `keel_peer_cluster_mismatch_total` on `/metrics` counts. Pass `--cluster-id <id>` to pin it: a node whose data directory belongs to another cluster then exits at startup with an error instead of running. Give each cluster its own `--cluster-name` if two of them share a member list and secret.
+
 Every flag can also be set as an environment variable, for example `KEEL_ID` for `--id`. Each member is `id@peer-address@client-address`; the client address is what followers put in their redirects, so it must be reachable by clients.
 
 ## Talking to it over HTTP

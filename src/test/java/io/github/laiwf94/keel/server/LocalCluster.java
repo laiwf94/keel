@@ -48,6 +48,12 @@ final class LocalCluster implements AutoCloseable {
   /** Per node: its current and next cluster secrets, when they differ from {@link #SECRET}. */
   final Map<String, List<String>> secrets = new java.util.HashMap<>();
 
+  /** The cluster name founding nodes generate their cluster id from. */
+  String clusterName = "test";
+
+  /** Per node: the cluster id it is started with, when it is pinned. */
+  final Map<String, String> clusterIds = new java.util.HashMap<>();
+
   // How often nodes check their TLS files for changes.
   Duration tlsReloadInterval = Duration.ofMillis(100);
 
@@ -108,7 +114,8 @@ final class LocalCluster implements AutoCloseable {
         new InetSocketAddress(LOOPBACK, p[0]),
         new InetSocketAddress(LOOPBACK, p[1]),
         initial,
-        "test",
+        clusterName,
+        Optional.ofNullable(clusterIds.get(id)),
         secrets.getOrDefault(id, List.of(SECRET)).get(0),
         secrets.getOrDefault(id, List.of(SECRET)).stream().skip(1).findFirst(),
         Optional.ofNullable(peerTls.get(id)),

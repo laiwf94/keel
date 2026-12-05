@@ -154,6 +154,228 @@ class PeerTransportTest {
     await(() -> wrongSecret.droppedCount() >= 1, "drop on the sender");
   }
 
+  PeerTransport transport(String id, ClusterId cluster, List<Message> inbox) throws IOException {
+    PeerTransport t =
+        new PeerTransport(
+            id,
+            cluster,
+            List.of(SECRET),
+            ANY,
+            p -> Optional.ofNullable(addresses.get(p)),
+            inbox::add,
+            PeerTransport.Options.DEFAULTS,
+            Optional.empty());
+    t.start();
+    addresses.put(id, new InetSocketAddress(LOOPBACK, t.port()));
+    open.add(t);
+    return t;
+  }
+
+  @Test
+  void aClusterMismatchIsCountedOnTheListener() throws Exception {
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = transport("b", "c1", SECRET, bIn);
+    PeerTransport x = transport("x", "c2", SECRET, List.of());
+    x.send(vote("x", "b", 1));
+    await(() -> b.clusterMismatchCount() == 1, "mismatch on the listener");
+    await(() -> x.droppedCount() >= 1, "drop on the dialer");
+    assertEquals(Optional.of("c1"), b.clusterId());
+    assertEquals(Optional.of("c2"), x.clusterId());
+    assertTrue(bIn.isEmpty());
+  }
+
+  @Test
+  void anUnboundListenerAdoptsTheDialersClusterAndThenRefusesOthers() throws Exception {
+    List<String> stored = new CopyOnWriteArrayList<>();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = transport("b", ClusterId.of(Optional.empty(), stored::add), bIn);
+    assertEquals(Optional.empty(), b.clusterId());
+    PeerTransport a = transport("a", "c1", SECRET, List.of());
+    a.send(vote("a", "b", 1));
+    await(() -> bIn.size() == 1, "delivery to the unbound node");
+    assertEquals(Optional.of("c1"), b.clusterId());
+    assertEquals(List.of("c1"), stored, "the id is stored once, before any message is accepted");
+
+    // Bound now: a node of another cluster that knows the secret is refused.
+    PeerTransport x = transport("x", "c2", SECRET, List.of());
+    x.send(vote("x", "b", 1));
+    await(() -> b.clusterMismatchCount() == 1, "mismatch");
+    // And b dials others as a member of c1.
+    List<Message> cIn = new CopyOnWriteArrayList<>();
+    transport("c", "c1", SECRET, cIn);
+    b.send(vote("b", "c", 1));
+    await(() -> cIn.size() == 1, "b reaches c");
+    assertEquals(1, bIn.size());
+    assertEquals(List.of("c1"), stored);
+  }
+
+  @Test
+  void anUnboundDialerAdoptsTheListenersCluster() throws Exception {
+    List<String> stored = new CopyOnWriteArrayList<>();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    transport("b", "c1", SECRET, bIn);
+    PeerTransport a = transport("a", ClusterId.of(Optional.empty(), stored::add), List.of());
+    a.send(vote("a", "b", 1));
+    await(() -> bIn.size() == 1, "delivery from the unbound node");
+    assertEquals(Optional.of("c1"), a.clusterId());
+    assertEquals(List.of("c1"), stored);
+  }
+
+  @Test
+  void twoUnboundNodesTalkAndStayUnbound() throws Exception {
+    List<String> stored = new CopyOnWriteArrayList<>();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = transport("b", ClusterId.of(Optional.empty(), stored::add), bIn);
+    PeerTransport a = transport("a", ClusterId.of(Optional.empty(), stored::add), List.of());
+    a.send(vote("a", "b", 1));
+    await(() -> bIn.size() == 1, "delivery");
+    assertEquals(Optional.empty(), a.clusterId());
+    assertEquals(Optional.empty(), b.clusterId());
+    assertTrue(stored.isEmpty());
+  }
+
+  @Test
+  void aNodeThatCannotStoreTheIdRefusesThePeerAndStaysUnbound() throws Exception {
+    java.util.concurrent.atomic.AtomicInteger attempts =
+        new java.util.concurrent.atomic.AtomicInteger();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b =
+        transport(
+            "b",
+            ClusterId.of(
+                Optional.empty(),
+                id -> {
+                  if (attempts.incrementAndGet() == 1) {
+                    throw new IOException("disk full");
+                  }
+                }),
+            bIn);
+    PeerTransport a = transport("a", "c1", SECRET, List.of());
+    a.send(vote("a", "b", 1));
+    await(() -> b.rejectedCount() >= 1, "refusal while the id cannot be stored");
+    assertTrue(attempts.get() >= 1);
+    // The dialer only learns of the refusal when its next write fails, so messages are lost until
+    // it reconnects, as with any dropped connection; Raft resends. Keep sending until one arrives.
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    for (int term = 2; bIn.isEmpty() && System.nanoTime() < deadline; term++) {
+      a.send(vote("a", "b", term));
+      Thread.sleep(20);
+    }
+    assertFalse(bIn.isEmpty(), "delivery after a reconnect");
+    assertEquals(Optional.of("c1"), b.clusterId());
+    assertEquals(2, attempts.get());
+    assertEquals(0, b.clusterMismatchCount());
+  }
+
+  @Test
+  void aListenerRefusesAReplyFromAnotherCluster() throws Exception {
+    // A fake listener that ignores the dialer's cluster id and answers as a member of c2.
+    try (java.net.ServerSocket server = new java.net.ServerSocket(0, 1, LOOPBACK)) {
+      Thread fake =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try (Socket s = server.accept()) {
+                      DataInputStream in = new DataInputStream(s.getInputStream());
+                      in.readFully(new byte[in.readInt()]);
+                      byte[] reply =
+                          new io.github.laiwf94.keel.codec.ByteWriter()
+                              .writeString("b")
+                              .writeString("c2")
+                              .writeRaw(Handshake.secretId(SECRET))
+                              .writeRaw(new byte[Handshake.NONCE_BYTES])
+                              .writeRaw(new byte[32])
+                              .toByteArray();
+                      DataOutputStream out = new DataOutputStream(s.getOutputStream());
+                      out.writeInt(reply.length);
+                      out.write(reply);
+                      out.flush();
+                      in.read();
+                    } catch (IOException ignored) {
+                      // The dialer hangs up, as it should.
+                    }
+                  });
+      try (Socket s = new Socket(LOOPBACK, server.getLocalPort())) {
+        IOException e =
+            assertThrows(
+                ClusterId.ClusterMismatchException.class,
+                () ->
+                    Handshake.dial(
+                        new DataInputStream(s.getInputStream()),
+                        new DataOutputStream(s.getOutputStream()),
+                        "c1",
+                        "a",
+                        "b",
+                        SECRET));
+        assertTrue(e.getMessage().contains("cluster c2"), e.getMessage());
+      }
+      fake.join();
+    }
+  }
+
+  @Test
+  void theClusterIdsAreCoveredByTheProofs() throws Exception {
+    // A party in the middle rewrites the dialer's cluster id from c1 to c2 on its way to an
+    // unbound listener, hoping the listener adopts c2. The listener's proof covers c2, so the
+    // dialer refuses it, never sends its own proof, and the listener adopts nothing.
+    List<String> stored = new CopyOnWriteArrayList<>();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport b = transport("b", ClusterId.of(Optional.empty(), stored::add), bIn);
+    try (Socket s = new Socket(LOOPBACK, b.port())) {
+      DataInputStream in = new DataInputStream(s.getInputStream());
+      DataOutputStream out = new DataOutputStream(s.getOutputStream());
+      // Run a genuine dialer for c1 against a pipe, capture its hello, and forward it rewritten.
+      java.io.PipedInputStream fromDialer = new java.io.PipedInputStream(4096);
+      java.io.PipedOutputStream dialerOut = new java.io.PipedOutputStream(fromDialer);
+      java.io.PipedInputStream toDialer = new java.io.PipedInputStream(4096);
+      java.io.PipedOutputStream dialerIn = new java.io.PipedOutputStream(toDialer);
+      Thread dialer =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try {
+                      Handshake.dial(
+                          new DataInputStream(toDialer),
+                          new DataOutputStream(dialerOut),
+                          "c1",
+                          "a",
+                          "b",
+                          SECRET);
+                    } catch (IOException expected) {
+                      // The listener's proof covers c2, so the dialer refuses it.
+                    }
+                  });
+      DataInputStream hello = new DataInputStream(fromDialer);
+      byte[] h = new byte[hello.readInt()];
+      hello.readFully(h);
+      // magic (4), version (1), then the cluster id as a length-prefixed string.
+      int len = java.nio.ByteBuffer.wrap(h, 5, 4).getInt();
+      assertEquals("c1", new String(h, 9, len, StandardCharsets.UTF_8));
+      h[10] = '2';
+      out.writeInt(h.length);
+      out.write(h);
+      out.flush();
+      // Pass the listener's reply back to the dialer, and the dialer's answer (if any) on.
+      byte[] reply = new byte[in.readInt()];
+      in.readFully(reply);
+      DataOutputStream back = new DataOutputStream(dialerIn);
+      back.writeInt(reply.length);
+      back.write(reply);
+      back.flush();
+      dialer.join();
+      dialerOut.close();
+      int n = hello.read();
+      if (n >= 0) {
+        out.write(n);
+        out.flush();
+      }
+    }
+    Thread.sleep(100);
+    assertTrue(stored.isEmpty(), "no id is adopted from a tampered handshake");
+    assertEquals(Optional.empty(), b.clusterId());
+    assertTrue(bIn.isEmpty());
+  }
+
   @Test
   void dialerChecksItReachedTheRightNode() throws Exception {
     List<Message> bIn = new CopyOnWriteArrayList<>();
@@ -440,6 +662,7 @@ class PeerTransportTest {
                       byte[] reply =
                           new io.github.laiwf94.keel.codec.ByteWriter()
                               .writeString("b")
+                              .writeString("c1")
                               .writeRaw(Handshake.secretId(NEXT))
                               .writeRaw(new byte[Handshake.NONCE_BYTES])
                               .writeRaw(new byte[32])
@@ -461,7 +684,7 @@ class PeerTransportTest {
                     Handshake.dial(
                         new DataInputStream(s.getInputStream()),
                         new DataOutputStream(s.getOutputStream()),
-                        "c1",
+                        ClusterId.of("c1"),
                         "a",
                         "b",
                         List.of(SECRET)));

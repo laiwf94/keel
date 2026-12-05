@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel.server;
 
 import io.github.laiwf94.keel.kv.KvMachine;
+import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.net.PeerTransport;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
@@ -9,6 +10,7 @@ import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.storage.FileStorage;
+import io.github.laiwf94.keel.storage.StorageException;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
@@ -31,6 +33,11 @@ public final class KeelServer implements AutoCloseable {
    *
    * @param initial the cluster's first configuration, identical on every founding node; {@link
    *     Configuration#EMPTY} for a node that will be added to a running cluster
+   * @param clusterName a founding node generates the cluster id from this name, the initial
+   *     configuration and the secret when it first starts with an empty data directory
+   * @param clusterId the cluster id the data directory must belong to. A directory bound to another
+   *     cluster is refused at startup; an empty one is bound to this id. Empty to accept whatever
+   *     the directory holds, or, for a node that joins, the id of its first peer.
    * @param secret shared by all nodes; peers prove they know it before any message is accepted
    * @param nextSecret the secret the cluster is rotating to, if a rotation is under way. The node
    *     accepts peers that know either secret and prefers the current one.
@@ -46,7 +53,8 @@ public final class KeelServer implements AutoCloseable {
       InetSocketAddress peerBind,
       InetSocketAddress httpBind,
       Configuration initial,
-      String clusterId,
+      String clusterName,
+      Optional<String> clusterId,
       String secret,
       Optional<String> nextSecret,
       Optional<Tls.Files> peerTls,
@@ -106,6 +114,30 @@ public final class KeelServer implements AutoCloseable {
     return secrets;
   }
 
+  /**
+   * Checks the data directory against the configured cluster id and binds a new one: to the
+   * configured id, or on a founding node to the id generated from the cluster name, the initial
+   * configuration and the current secret. A node that joins with neither stays unbound until its
+   * first peer handshake, which stores the peer's id here.
+   *
+   * @throws FileStorage.ClusterMismatchException if the directory belongs to another cluster
+   */
+  static ClusterId bindCluster(Config c, FileStorage storage) {
+    c.clusterId().ifPresent(storage::bindCluster);
+    if (storage.clusterId().isEmpty() && !c.initial().isEmpty()) {
+      storage.bindCluster(ClusterId.derive(c.clusterName(), c.initial(), secrets(c).get(0)));
+    }
+    return ClusterId.of(
+        storage.clusterId(),
+        id -> {
+          try {
+            storage.bindCluster(id);
+          } catch (StorageException e) {
+            throw new IOException(e.getMessage(), e);
+          }
+        });
+  }
+
   /** Opens storage, binds both ports and starts serving. */
   public static KeelServer start(Config c, PrintStream logOut, Runnable onFatal)
       throws IOException {
@@ -146,6 +178,13 @@ public final class KeelServer implements AutoCloseable {
               r::secondsToExpiry);
         });
     FileStorage storage = new FileStorage(c.dataDir());
+    ClusterId cluster;
+    try {
+      cluster = bindCluster(c, storage);
+    } catch (RuntimeException e) {
+      storage.close();
+      throw e;
+    }
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
     PeerTransport transport = null;
     NodeLoop loop = null;
@@ -153,7 +192,7 @@ public final class KeelServer implements AutoCloseable {
       transport =
           new PeerTransport(
               c.id(),
-              c.clusterId(),
+              cluster,
               secrets(c),
               c.peerBind(),
               peer ->
@@ -173,6 +212,10 @@ public final class KeelServer implements AutoCloseable {
           "keel_peer_next_secret_handshakes_total",
           "Peer handshakes keyed by the next cluster secret because the peer lacked the current one.",
           t::nextSecretSessionCount);
+      metrics.counter(
+          "keel_peer_cluster_mismatch_total",
+          "Peer handshakes refused because the other node belongs to a different cluster.",
+          t::clusterMismatchCount);
       KvMachine kv = new KvMachine(c.sessionTimeoutMs(), c.maxSessions());
       loop =
           new NodeLoop(
@@ -193,6 +236,7 @@ public final class KeelServer implements AutoCloseable {
               c.httpBind(),
               httpTls,
               loop,
+              t::clusterId,
               kv,
               metrics,
               log,
@@ -218,7 +262,9 @@ public final class KeelServer implements AutoCloseable {
           "http_scheme",
           http.scheme(),
           "members",
-          loop.status().config().ids());
+          loop.status().config().ids(),
+          "cluster_id",
+          cluster);
       return new KeelServer(
           storage, transport, loop, http, reloader, log, handoffTimeout(c.raft(), c.loop()));
     } catch (IOException | RuntimeException e) {

@@ -27,13 +27,16 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Durable storage in one directory.
  *
  * <ul>
- *   <li>{@code state} holds the term and vote. It is replaced atomically: write a temporary file,
- *       fsync it, rename it over the old one, fsync the directory.
+ *   <li>{@code state} holds the term, the vote and the id of the cluster the directory belongs to.
+ *       It is replaced atomically: write a temporary file, fsync it, rename it over the old one,
+ *       fsync the directory. A state file from before cluster ids has none, and the directory is
+ *       unbound until {@link #bindCluster} is called.
  *   <li>{@code snapshot} holds the latest snapshot in the streamed layout of {@link SnapshotFile}.
  *       A new snapshot is written a block at a time to {@code snapshot.N.tmp}, fsynced, and renamed
  *       over it, followed by a directory fsync, so neither writing nor installing one needs the
@@ -73,6 +76,11 @@ public final class FileStorage implements Storage, AutoCloseable {
   private final FileLock lock;
   private SegmentedLog log;
   private HardState pendingState;
+  // Guards writes of the state file and the two fields below: the node loop saves its hard state
+  // while a peer handshake may bind the cluster id from another thread.
+  private final ReentrantLock stateLock = new ReentrantLock();
+  private HardState savedState = HardState.INITIAL;
+  private volatile String clusterId = "";
   private long fsyncs;
   private long tornBytesDropped;
   private long segmentsCompacted;
@@ -154,6 +162,7 @@ public final class FileStorage implements Storage, AutoCloseable {
 
   private void recover() throws IOException {
     HardState hs = readState();
+    savedState = hs;
     deleteTempSnapshots();
     Optional<Snapshot> snapshot = readSnapshot();
     snapIndex = snapshot.map(s -> s.meta().index()).orElse(0L);
@@ -264,6 +273,9 @@ public final class FileStorage implements Storage, AutoCloseable {
     try {
       ByteReader r = new ByteReader(payload);
       HardState hs = new HardState(r.readNonNegativeLong(), r.readString(64));
+      if (r.remaining() > 0) {
+        clusterId = r.readString(64);
+      }
       r.expectEnd();
       return hs;
     } catch (CodecException | IllegalArgumentException e) {
@@ -510,14 +522,70 @@ public final class FileStorage implements Storage, AutoCloseable {
   public void sync() {
     try {
       if (pendingState != null) {
-        ByteWriter w = new ByteWriter(80);
-        w.writeLong(pendingState.term()).writeString(pendingState.votedFor());
-        replaceAtomically("state", w.toByteArray());
+        writeState(pendingState, null);
         pendingState = null;
       }
       log.sync();
     } catch (IOException e) {
       throw new StorageException("sync failed: " + e.getMessage(), e);
+    }
+  }
+
+  /** Writes the state file with {@code hs} and {@code cluster}, or the stored id if it is null. */
+  private void writeState(HardState hs, String clusterOrNull) throws IOException {
+    stateLock.lock();
+    try {
+      String cluster = clusterOrNull == null ? clusterId : clusterOrNull;
+      ByteWriter w = new ByteWriter(160);
+      w.writeLong(hs.term()).writeString(hs.votedFor()).writeString(cluster);
+      replaceAtomically("state", w.toByteArray());
+      savedState = hs;
+      clusterId = cluster;
+    } finally {
+      stateLock.unlock();
+    }
+  }
+
+  /** The id of the cluster this directory belongs to; empty if it is not bound to one yet. */
+  public Optional<String> clusterId() {
+    String c = clusterId;
+    return c.isEmpty() ? Optional.empty() : Optional.of(c);
+  }
+
+  /**
+   * Binds the directory to cluster {@code id}, storing it durably before returning, or checks that
+   * it already belongs to that cluster. A founding node binds a new directory at bootstrap; a
+   * joining node binds when it learns the id from its first peer. It may be called from any thread.
+   *
+   * @throws ClusterMismatchException if the directory belongs to another cluster
+   * @throws StorageException if the id cannot be stored; the directory stays unbound
+   */
+  public void bindCluster(String id) {
+    if (id.isEmpty() || id.length() > 64) {
+      throw new IllegalArgumentException("bad cluster id: " + id);
+    }
+    stateLock.lock();
+    try {
+      if (clusterId.equals(id)) {
+        return;
+      }
+      if (!clusterId.isEmpty()) {
+        throw new ClusterMismatchException(dir, clusterId, id);
+      }
+      writeState(savedState, id);
+    } catch (IOException e) {
+      throw new StorageException("cannot store the cluster id: " + e.getMessage(), e);
+    } finally {
+      stateLock.unlock();
+    }
+  }
+
+  /** A data directory belongs to a different cluster than the node expects. */
+  public static final class ClusterMismatchException extends StorageException {
+    private static final long serialVersionUID = 1L;
+
+    ClusterMismatchException(Path dir, String stored, String expected) {
+      super(dir + " belongs to cluster " + stored + ", not " + expected);
     }
   }
 

@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -75,6 +76,7 @@ public final class HttpApi implements AutoCloseable {
   private static final Pattern VERSION = Pattern.compile("\"?(\\d{1,18})\"?");
 
   private final NodeLoop loop;
+  private final Supplier<Optional<String>> clusterId;
   private final KvMachine kv;
   private final Metrics metrics;
   private final Log log;
@@ -91,17 +93,22 @@ public final class HttpApi implements AutoCloseable {
    * Serves plain HTTP when {@code tls} is empty. With {@code tls}, the API is served over HTTPS
    * with that certificate, and redirects to the leader use {@code https://}; every node of a
    * cluster must then serve HTTPS.
+   *
+   * @param clusterId the node's cluster id for {@code GET /v1/status}; empty until a joining node
+   *     learns it
    */
   public HttpApi(
       InetSocketAddress bind,
       Optional<Tls> tls,
       NodeLoop loop,
+      Supplier<Optional<String>> clusterId,
       KvMachine kv,
       Metrics metrics,
       Log log,
       Options opts)
       throws IOException {
     this.loop = loop;
+    this.clusterId = clusterId;
     this.kv = kv;
     this.metrics = metrics;
     this.log = log;
@@ -711,6 +718,7 @@ public final class HttpApi implements AutoCloseable {
     NodeStatus s = loop.status();
     Map<String, Object> m = new LinkedHashMap<>();
     m.put("id", s.id());
+    m.put("cluster_id", clusterId.get().orElse(null));
     m.put("role", s.role().name().toLowerCase(Locale.ROOT));
     m.put("term", s.term());
     m.put("leader", s.leader().isEmpty() ? null : s.leader());

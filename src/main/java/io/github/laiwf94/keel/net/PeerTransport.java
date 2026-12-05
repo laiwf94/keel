@@ -71,7 +71,7 @@ public final class PeerTransport implements AutoCloseable {
   private static final int TAG_BYTES = 32;
 
   private final String selfId;
-  private final String clusterId;
+  private final ClusterId clusterId;
   private final List<byte[]> secrets;
   private final Options opts;
   private final Optional<Tls> tls;
@@ -89,6 +89,7 @@ public final class PeerTransport implements AutoCloseable {
   final AtomicLong received = new AtomicLong();
   final AtomicLong rejected = new AtomicLong();
   final AtomicLong nextSecretSessions = new AtomicLong();
+  final AtomicLong clusterMismatches = new AtomicLong();
 
   /**
    * Binds the peer port. Call {@link #start()} to begin accepting connections.
@@ -126,17 +127,33 @@ public final class PeerTransport implements AutoCloseable {
     this(selfId, clusterId, List.of(secret), bind, resolver, inbound, opts, tls);
   }
 
+  /** As below, for a node that knows its cluster id. */
+  public PeerTransport(
+      String selfId,
+      String clusterId,
+      List<byte[]> secrets,
+      InetSocketAddress bind,
+      Function<String, Optional<InetSocketAddress>> resolver,
+      Consumer<Message> inbound,
+      Options opts,
+      Optional<Tls> tls)
+      throws IOException {
+    this(selfId, ClusterId.of(clusterId), secrets, bind, resolver, inbound, opts, tls);
+  }
+
   /**
    * As above, with the cluster secrets this node holds: its current secret first and, while the
    * cluster secret is being rotated, the next one. Connections are dialed offering both, current
-   * first, and two nodes talk as long as they hold one secret in common.
+   * first, and two nodes talk as long as they hold one secret in common. Peers that know a
+   * different {@code clusterId} are refused; if this node does not know its id yet, it adopts the
+   * id of the first peer it completes a handshake with.
    *
    * @throws IllegalArgumentException unless there are one or two distinct secrets of at least 16
    *     bytes each
    */
   public PeerTransport(
       String selfId,
-      String clusterId,
+      ClusterId clusterId,
       List<byte[]> secrets,
       InetSocketAddress bind,
       Function<String, Optional<InetSocketAddress>> resolver,
@@ -189,6 +206,16 @@ public final class PeerTransport implements AutoCloseable {
    */
   public long nextSecretSessionCount() {
     return nextSecretSessions.get();
+  }
+
+  /** Peer handshakes refused because the two nodes belong to different clusters. */
+  public long clusterMismatchCount() {
+    return clusterMismatches.get();
+  }
+
+  /** This node's cluster id; empty until a node that joins learns it from its first peer. */
+  public Optional<String> clusterId() {
+    return clusterId.get();
   }
 
   /** Queues a message for its peer. Never blocks; drops the message if the queue is full. */
@@ -259,6 +286,9 @@ public final class PeerTransport implements AutoCloseable {
     } catch (IOException | CodecException e) {
       if (!closed && !(e instanceof SocketException && "Socket closed".equals(e.getMessage()))) {
         rejected.incrementAndGet();
+        if (e instanceof ClusterId.ClusterMismatchException) {
+          clusterMismatches.incrementAndGet();
+        }
       }
     } finally {
       synchronized (inboundSockets) {
@@ -372,6 +402,9 @@ public final class PeerTransport implements AutoCloseable {
           sent.addAndGet(batch.size());
           backoffMs = 0;
         } catch (IOException | RuntimeException e) {
+          if (e instanceof ClusterId.ClusterMismatchException && !closed) {
+            clusterMismatches.incrementAndGet();
+          }
           dropped.addAndGet(batch.size());
           disconnect();
           if (!backoff()) {

@@ -67,6 +67,109 @@ class FileStorageTest {
   }
 
   @Test
+  void aNewDirectoryIsUnboundUntilItIsBoundAndThenKeepsItsCluster() {
+    Path dir = tmp.resolve("d");
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(java.util.Optional.empty(), s.clusterId());
+      s.load();
+      s.bindCluster("c1");
+      s.bindCluster("c1");
+      assertEquals(java.util.Optional.of("c1"), s.clusterId());
+      FileStorage.ClusterMismatchException e =
+          assertThrows(FileStorage.ClusterMismatchException.class, () -> s.bindCluster("c2"));
+      assertTrue(e.getMessage().contains("belongs to cluster c1, not c2"), e.getMessage());
+      assertThrows(IllegalArgumentException.class, () -> s.bindCluster(""));
+    }
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(java.util.Optional.of("c1"), s.clusterId());
+      assertThrows(FileStorage.ClusterMismatchException.class, () -> s.bindCluster("c2"));
+    }
+  }
+
+  @Test
+  void bindingKeepsTheHardStateAndSavingTheHardStateKeepsTheCluster() {
+    Path dir = tmp.resolve("d");
+    try (FileStorage s = new FileStorage(dir)) {
+      s.load();
+      s.saveHardState(new HardState(3, "a"));
+      // Not yet synced: binding stores the last durable hard state, not the pending one.
+      s.bindCluster("c1");
+    }
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(HardState.INITIAL, s.load().hardState());
+      assertEquals(java.util.Optional.of("c1"), s.clusterId());
+      s.saveHardState(new HardState(4, "b"));
+      s.sync();
+    }
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(new HardState(4, "b"), s.load().hardState());
+      assertEquals(java.util.Optional.of("c1"), s.clusterId());
+    }
+  }
+
+  @Test
+  void aStateFileFromBeforeClusterIdsIsReadAsUnbound() throws IOException {
+    Path dir = tmp.resolve("d");
+    Files.createDirectories(dir);
+    byte[] payload = new ByteWriter().writeLong(7).writeString("b").toByteArray();
+    Files.write(dir.resolve("state"), SegmentedLog.record(payload));
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(new HardState(7, "b"), s.load().hardState());
+      assertEquals(java.util.Optional.empty(), s.clusterId());
+      s.bindCluster("c1");
+    }
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(new HardState(7, "b"), s.load().hardState());
+      assertEquals(java.util.Optional.of("c1"), s.clusterId());
+    }
+  }
+
+  @Test
+  void bindingFromAnotherThreadWhileTheNodeSavesItsStateLosesNeither() throws Exception {
+    Path dir = tmp.resolve("d");
+    try (FileStorage s = new FileStorage(dir)) {
+      s.load();
+      java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+      Thread binder =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try {
+                      go.await();
+                      Thread.sleep(2);
+                      s.bindCluster("c1");
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                    }
+                  });
+      go.countDown();
+      for (int term = 1; term <= 50; term++) {
+        s.saveHardState(new HardState(term, "a"));
+        s.sync();
+      }
+      binder.join();
+    }
+    try (FileStorage s = new FileStorage(dir)) {
+      assertEquals(new HardState(50, "a"), s.load().hardState());
+      assertEquals(java.util.Optional.of("c1"), s.clusterId());
+    }
+  }
+
+  @Test
+  void aCorruptClusterIdFailsTheChecksum() throws IOException {
+    Path dir = tmp.resolve("d");
+    try (FileStorage s = new FileStorage(dir)) {
+      s.load();
+      s.bindCluster("c1");
+    }
+    byte[] b = Files.readAllBytes(dir.resolve("state"));
+    b[b.length - 1] ^= 1;
+    Files.write(dir.resolve("state"), b);
+    StorageException e = assertThrows(StorageException.class, () -> new FileStorage(dir));
+    assertTrue(e.getMessage().contains("checksum"), e.getMessage());
+  }
+
+  @Test
   void entriesAndHardStateSurviveARestart() {
     Path dir = tmp.resolve("n");
     try (FileStorage s = new FileStorage(dir)) {
