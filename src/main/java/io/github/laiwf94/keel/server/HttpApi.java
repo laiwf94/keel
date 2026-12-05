@@ -72,6 +72,20 @@ public final class HttpApi implements AutoCloseable {
       Duration transferTimeout,
       Clock clock) {}
 
+  /**
+   * The JDK server leaves Nagle's algorithm on unless this property is set when its configuration
+   * class loads, and it writes a response's headers and body separately. On Linux the body then
+   * waits for the client's delayed ACK of the headers, about 40 ms on every request. Set it here,
+   * before any server is created through {@link #newServer}, unless the operator set it already.
+   */
+  static final String NO_DELAY_PROPERTY = "sun.net.httpserver.nodelay";
+
+  static {
+    if (System.getProperty(NO_DELAY_PROPERTY) == null) {
+      System.setProperty(NO_DELAY_PROPERTY, "true");
+    }
+  }
+
   private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
   private static final Pattern VERSION = Pattern.compile("\"?(\\d{1,18})\"?");
 
@@ -117,17 +131,24 @@ public final class HttpApi implements AutoCloseable {
     this.adminTokenHash = opts.adminToken().map(HttpApi::sha256).orElse(null);
     this.requests = metrics.counter("keel_http_requests_total", "HTTP requests handled.");
     this.errors = metrics.counter("keel_http_errors_total", "HTTP responses with status 5xx.");
-    if (tls.isPresent()) {
-      HttpsServer https = HttpsServer.create(bind, 1024);
-      https.setHttpsConfigurator(tls.get().httpsConfigurator());
-      this.server = https;
-      this.scheme = "https";
-    } else {
-      this.server = HttpServer.create(bind, 1024);
-      this.scheme = "http";
-    }
+    this.server = newServer(bind, tls, 1024);
+    this.scheme = tls.isPresent() ? "https" : "http";
     server.setExecutor(executor);
     server.createContext("/", this::handle);
+  }
+
+  /**
+   * An unstarted JDK server on {@code bind}: HTTPS with {@code tls}'s certificate, or plain HTTP.
+   * Its connections have Nagle's algorithm off.
+   */
+  static HttpServer newServer(InetSocketAddress bind, Optional<Tls> tls, int backlog)
+      throws IOException {
+    if (tls.isEmpty()) {
+      return HttpServer.create(bind, backlog);
+    }
+    HttpsServer https = HttpsServer.create(bind, backlog);
+    https.setHttpsConfigurator(tls.get().httpsConfigurator());
+    return https;
   }
 
   public void start() {

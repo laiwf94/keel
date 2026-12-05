@@ -66,6 +66,26 @@ class HttpApiTest {
     return send(req(node, "/v1/kv/" + key).GET().build());
   }
 
+  /**
+   * The JDK server writes a response's headers and body separately. With Nagle's algorithm on, the
+   * body waits for the client's delayed ACK, about 40 ms on Linux, so every request took over 40
+   * ms. Keep-alive requests on one connection must take a fraction of that.
+   */
+  @Test
+  void responsesAreNotHeldBackByNagle() throws Exception {
+    assertEquals("true", System.getProperty(HttpApi.NO_DELAY_PROPERTY));
+    assertEquals(200, put("nagle", "x".repeat(100)).statusCode());
+    long[] ms = new long[41];
+    for (int i = 0; i < ms.length; i++) {
+      long t0 = System.nanoTime();
+      HttpResponse<String> r = send(req(leader, "/v1/kv/nagle?consistency=stale").GET().build());
+      ms[i] = (System.nanoTime() - t0) / 1_000_000;
+      assertEquals(200, r.statusCode());
+    }
+    java.util.Arrays.sort(ms);
+    assertTrue(ms[ms.length / 2] < 20, "median " + ms[ms.length / 2] + " ms");
+  }
+
   /** Sends a request line the HTTP client would refuse to build; returns the status code. */
   int raw(String requestLine) throws IOException {
     try (java.net.Socket sock =

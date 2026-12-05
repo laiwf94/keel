@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.sun.net.httpserver.HttpsServer;
+import com.sun.net.httpserver.HttpServer;
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
 import io.github.laiwf94.keel.net.TestPki;
@@ -169,8 +169,11 @@ class HttpsTest {
   @Test
   void theClientDoesNotFollowARedirectFromHttpsToHttp() throws Exception {
     TestPki ca = TestPki.ca(tmp.resolve("pki"), "keel-ca");
-    HttpsServer s = HttpsServer.create(new InetSocketAddress(LocalCluster.LOOPBACK, 0), 16);
-    s.setHttpsConfigurator(Tls.load(ca.issue("n1")).httpsConfigurator());
+    HttpServer s =
+        HttpApi.newServer(
+            new InetSocketAddress(LocalCluster.LOOPBACK, 0),
+            Optional.of(Tls.load(ca.issue("n1"))),
+            16);
     s.createContext(
         "/",
         ex -> {
