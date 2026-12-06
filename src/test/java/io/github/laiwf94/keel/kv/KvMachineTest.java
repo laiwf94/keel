@@ -229,4 +229,212 @@ class KvMachineTest {
     }
     assertArrayEquals(bytes(x), bytes(y));
   }
+
+  static java.util.List<String> keys(KvMachine.Page page) {
+    return page.entries().stream().map(KvMachine.Entry::key).toList();
+  }
+
+  static KvMachine machineWith(String... keys) {
+    KvMachine m = new KvMachine(60_000, 10);
+    long index = 1;
+    for (String k : keys) {
+      apply(m, index++, Command.put(1, 0, 0, k, b("v-" + k), -1));
+    }
+    return m;
+  }
+
+  static final java.util.Optional<String> NONE = java.util.Optional.empty();
+
+  @Test
+  void keysAreOrderedByTheirUtf8Bytes() {
+    // U+E000 sorts before U+1F600 in UTF-8 but after it in UTF-16, where U+1F600 is a surrogate
+    // pair starting with U+D83D.
+    String smile = new String(Character.toChars(0x1F600));
+    KvMachine m = machineWith(smile, "\uE000", "\uFFFD", "z", "a", "\u00e9", "\uD7FF", "ab");
+    assertEquals(
+        java.util.List.of("a", "ab", "z", "\u00e9", "\uD7FF", "\uE000", "\uFFFD", smile),
+        keys(m.scan(KvMachine.Range.all(), NONE, 100, 1 << 20, false)));
+    assertTrue("\uE000".compareTo(smile) > 0, "UTF-16 order differs here");
+    assertTrue(KvMachine.KEY_ORDER.compare("\uE000", smile) < 0);
+
+    // For random strings over the whole range of code points, the order is the order of the
+    // UTF-8 bytes, compared unsigned.
+    java.util.Random r = new java.util.Random(7);
+    int[] edges = {0x20, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFF, 0x10000, 0x10FFFF};
+    for (int i = 0; i < 20_000; i++) {
+      String x = randomKey(r, edges);
+      String y = r.nextInt(4) == 0 ? x + randomKey(r, edges) : randomKey(r, edges);
+      int bytes =
+          Integer.signum(
+              java.util.Arrays.compareUnsigned(
+                  x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8)));
+      assertEquals(bytes, Integer.signum(KvMachine.KEY_ORDER.compare(x, y)), x + " vs " + y);
+      assertEquals(-bytes, Integer.signum(KvMachine.KEY_ORDER.compare(y, x)));
+    }
+  }
+
+  static String randomKey(java.util.Random r, int[] edges) {
+    StringBuilder sb = new StringBuilder();
+    int n = 1 + r.nextInt(4);
+    for (int i = 0; i < n; i++) {
+      int cp;
+      do {
+        cp =
+            r.nextBoolean()
+                ? edges[r.nextInt(edges.length)] + r.nextInt(3) - 1
+                : 0x20 + r.nextInt(0x10FFFF - 0x20);
+      } while (cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000) || cp == 0x7F);
+      sb.appendCodePoint(cp);
+    }
+    return sb.toString();
+  }
+
+  @Test
+  void prefixAndRangeScansReturnKeysInOrder() {
+    KvMachine m = machineWith("app/b", "app/a", "apple", "app", "ap", "b", "app/c/d", "apq");
+    KvMachine.Page p = m.scan(KvMachine.Range.prefix("app/"), NONE, 100, 1 << 20, false);
+    assertEquals(java.util.List.of("app/a", "app/b", "app/c/d"), keys(p));
+    assertTrue(!p.more());
+    assertEquals("v-app/a", new String(p.entries().get(0).value().bytes(), StandardCharsets.UTF_8));
+    assertEquals(2, p.entries().get(0).value().version());
+    assertEquals(
+        java.util.List.of("app", "app/a", "app/b", "app/c/d", "apple"),
+        keys(m.scan(KvMachine.Range.prefix("app"), NONE, 100, 1 << 20, false)));
+    assertEquals(
+        java.util.List.of(), keys(m.scan(KvMachine.Range.prefix("zz"), NONE, 100, 1 << 20, false)));
+    // [start, end): start included, end excluded, either side may be open.
+    assertEquals(
+        java.util.List.of("app/b", "app/c/d", "apple"),
+        keys(
+            m.scan(
+                KvMachine.Range.between("app/b", java.util.Optional.of("apq")),
+                NONE,
+                100,
+                1 << 20,
+                false)));
+    assertEquals(
+        java.util.List.of("apq", "b"),
+        keys(m.scan(KvMachine.Range.between("apple0", NONE), NONE, 100, 1 << 20, false)));
+    assertEquals(
+        java.util.List.of("ap", "app"),
+        keys(
+            m.scan(
+                KvMachine.Range.between("", java.util.Optional.of("app/")),
+                NONE,
+                100,
+                1 << 20,
+                false)));
+    // An empty or inverted range is empty.
+    assertEquals(
+        java.util.List.of(),
+        keys(
+            m.scan(
+                KvMachine.Range.between("b", java.util.Optional.of("a")),
+                NONE,
+                100,
+                1 << 20,
+                false)));
+    // A prefix narrows a start and end: before the prefix starts from it, after it is empty.
+    assertEquals(
+        java.util.List.of("app/a", "app/b"),
+        keys(
+            m.scan(
+                new KvMachine.Range("a", java.util.Optional.of("app/c"), "app/"),
+                NONE,
+                100,
+                1 << 20,
+                false)));
+    assertEquals(
+        java.util.List.of(),
+        keys(m.scan(new KvMachine.Range("b", NONE, "app/"), NONE, 100, 1 << 20, false)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> m.scan(KvMachine.Range.all(), NONE, 0, 1 << 20, false));
+    assertThrows(
+        IllegalArgumentException.class, () -> m.scan(KvMachine.Range.all(), NONE, 1, 0, false));
+    assertThrows(NullPointerException.class, () -> new KvMachine.Range(null, NONE, ""));
+  }
+
+  @Test
+  void pagesFollowEachOtherWithoutGapsOrRepeats() {
+    java.util.Random r = new java.util.Random(3);
+    KvMachine m = new KvMachine(60_000, 10);
+    java.util.TreeSet<String> all = new java.util.TreeSet<>(KvMachine.KEY_ORDER);
+    for (int i = 1; i <= 500; i++) {
+      String k = (r.nextBoolean() ? "p/" : "q/") + Integer.toString(r.nextInt(10_000), 36);
+      apply(m, i, Command.put(1, 0, 0, k, new byte[r.nextInt(40)], -1));
+      all.add(k);
+    }
+    for (KvMachine.Range range :
+        java.util.List.of(
+            KvMachine.Range.prefix("p/"),
+            KvMachine.Range.between("p/5", java.util.Optional.of("q/5")),
+            KvMachine.Range.all())) {
+      java.util.List<String> expected = all.stream().filter(range::contains).toList();
+      for (int limit : new int[] {1, 7, 1000}) {
+        java.util.List<String> got = new java.util.ArrayList<>();
+        java.util.Optional<String> after = NONE;
+        int pages = 0;
+        while (true) {
+          KvMachine.Page p = m.scan(range, after, limit, 1 << 20, false);
+          assertTrue(p.entries().size() <= limit);
+          got.addAll(keys(p));
+          pages++;
+          if (!p.more()) {
+            break;
+          }
+          assertEquals(limit, p.entries().size(), "a page ends early only at the end");
+          after = java.util.Optional.of(got.get(got.size() - 1));
+        }
+        assertEquals(expected, got, range + " limit " + limit);
+        assertEquals(Math.max(1, (expected.size() + limit - 1) / limit), pages);
+      }
+    }
+    // A page that ends exactly at the last key does not claim there is more.
+    KvMachine few = machineWith("a", "b");
+    assertTrue(!few.scan(KvMachine.Range.all(), NONE, 2, 1 << 20, false).more());
+    assertTrue(few.scan(KvMachine.Range.all(), NONE, 1, 1 << 20, false).more());
+    // A token before the range starts the range from its beginning.
+    assertEquals(
+        java.util.List.of("b"),
+        keys(
+            few.scan(
+                KvMachine.Range.between("b", NONE),
+                java.util.Optional.of("a"),
+                9,
+                1 << 20,
+                false)));
+  }
+
+  @Test
+  void aPageStopsAtItsByteBudget() {
+    KvMachine m = new KvMachine(60_000, 10);
+    for (int i = 0; i < 10; i++) {
+      apply(m, i + 1, Command.put(1, 0, 0, "k" + i, new byte[1000], -1));
+    }
+    // Each entry is 1002 bytes: three fit in 3500, the fourth would not.
+    KvMachine.Page p = m.scan(KvMachine.Range.all(), NONE, 100, 3500, false);
+    assertEquals(java.util.List.of("k0", "k1", "k2"), keys(p));
+    assertTrue(p.more());
+    // One entry larger than the budget is still returned on its own, so a scan always advances.
+    p = m.scan(KvMachine.Range.all(), java.util.Optional.of("k2"), 100, 10, false);
+    assertEquals(java.util.List.of("k3"), keys(p));
+    assertTrue(p.more());
+    // Without values, only the keys count.
+    p = m.scan(KvMachine.Range.all(), NONE, 100, 3500, true);
+    assertEquals(10, p.entries().size());
+    assertTrue(!p.more());
+  }
+
+  @Test
+  void restoredMachinesKeepTheKeyOrder() {
+    String smile = new String(Character.toChars(0x1F600));
+    KvMachine m = machineWith(smile, "\uE000", "a");
+    KvMachine copy = new KvMachine(60_000, 10);
+    restore(copy, bytes(m));
+    assertEquals(
+        java.util.List.of("a", "\uE000", smile),
+        keys(copy.scan(KvMachine.Range.all(), NONE, 10, 1 << 20, false)));
+    assertArrayEquals(bytes(m), bytes(copy));
+  }
 }

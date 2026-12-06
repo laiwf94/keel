@@ -369,4 +369,118 @@ class HttpApiTest {
     assertThrows(IllegalArgumentException.class, () -> KeelServer.address("h:x"));
     assertTrue(StandardCharsets.UTF_8.name().length() > 0);
   }
+
+  HttpResponse<String> scan(String node, String query) throws Exception {
+    return send(req(node, "/v1/kv?" + query).GET().build());
+  }
+
+  static java.util.List<String> scannedKeys(String json) {
+    java.util.List<String> keys = new java.util.ArrayList<>();
+    Matcher m = Pattern.compile("\\{\"key\":\"([^\"]*)\"").matcher(json);
+    while (m.find()) {
+      keys.add(m.group(1));
+    }
+    return keys;
+  }
+
+  static String token(String json) {
+    Matcher m = Pattern.compile("\"next_page_token\":\"([^\"]+)\"").matcher(json);
+    return m.find() ? m.group(1) : null;
+  }
+
+  @Test
+  void prefixScansPageThroughKeysInOrder() throws Exception {
+    java.util.List<String> written = new java.util.ArrayList<>();
+    for (int i = 24; i >= 0; i--) {
+      String k = String.format("scan/p/%02d", i);
+      assertEquals(200, put(k.replace("/", "%2F"), "v" + i).statusCode());
+      written.add(0, k);
+    }
+    put("scan%2Fp", "outside");
+    put("scan%2Fq", "outside");
+
+    HttpResponse<String> all = scan(leader, "prefix=scan%2Fp%2F");
+    assertEquals(200, all.statusCode(), all.body());
+    assertEquals(written, scannedKeys(all.body()));
+    assertTrue(all.body().contains("\"more\":false"), all.body());
+    assertTrue(all.body().contains("\"value\":\"djA=\""), all.body()); // base64 of "v0"
+    assertEquals(null, token(all.body()));
+    long applied = Long.parseLong(all.headers().firstValue("Keel-Applied-Index").orElseThrow());
+    assertTrue(applied >= 27);
+
+    // Pages of 10: 10, 10 and 5 keys, each token continuing after the last key.
+    java.util.List<String> paged = new java.util.ArrayList<>();
+    String token = null;
+    int pages = 0;
+    do {
+      HttpResponse<String> p =
+          scan(leader, "prefix=scan/p/&limit=10" + (token == null ? "" : "&page_token=" + token));
+      assertEquals(200, p.statusCode(), p.body());
+      paged.addAll(scannedKeys(p.body()));
+      token = token(p.body());
+      pages++;
+      assertEquals(token != null, p.body().contains("\"more\":true"), p.body());
+    } while (token != null);
+    assertEquals(written, paged);
+    assertEquals(3, pages);
+
+    // [start, end) and keys only.
+    HttpResponse<String> range =
+        scan(leader, "start=scan/p/05&end=scan/p/08&keys_only=true&consistency=lease");
+    assertEquals(200, range.statusCode(), range.body());
+    assertEquals(
+        java.util.List.of("scan/p/05", "scan/p/06", "scan/p/07"), scannedKeys(range.body()));
+    assertTrue(!range.body().contains("\"value\""), range.body());
+    assertTrue(range.body().contains("\"version\":"), range.body());
+
+    // A follower serves stale scans itself and redirects the rest, keeping the query.
+    HttpResponse<String> stale = scan(follower, "prefix=scan/p/&consistency=stale&limit=1");
+    assertEquals(200, stale.statusCode(), stale.body());
+    HttpResponse<String> redirected = scan(follower, "prefix=scan/p/&limit=1");
+    assertEquals(307, redirected.statusCode());
+    assertEquals(
+        cluster.url(leader) + "/v1/kv?prefix=scan/p/&limit=1",
+        redirected.headers().firstValue("Location").orElseThrow());
+  }
+
+  @Test
+  void scanParametersAreChecked() throws Exception {
+    put("scan%2Bplus", "x");
+    // '+' is a plus sign in a prefix, as in a key's path, not a space.
+    assertEquals(java.util.List.of("scan+plus"), scannedKeys(scan(leader, "prefix=scan+").body()));
+    String[] bad = {
+      "perfix=a",
+      "limit=0",
+      "limit=10001",
+      "limit=x",
+      "keys_only=yes",
+      "consistency=eventual",
+      "prefix=%C3%28",
+      "prefix=a%0Ab",
+      "end=" + "k".repeat(1025),
+      "page_token=***",
+      "page_token=",
+      "page_token=wyg", // base64 of bytes that are not UTF-8
+    };
+    for (String q : bad) {
+      HttpResponse<String> r = scan(leader, q);
+      assertEquals(400, r.statusCode(), q + ": " + r.body());
+    }
+    assertEquals(400, raw("GET /v1/kv?prefix=caf\u00e9 HTTP/1.1"));
+    assertEquals(400, raw("GET /v1/kv?prefix=%ZZ HTTP/1.1"));
+    assertEquals(400, raw("GET /v1/kv?start=% HTTP/1.1"));
+    assertEquals(
+        405, send(req(leader, "/v1/kv").DELETE().build()).statusCode(), "scans are read-only");
+    assertEquals(
+        401,
+        send(HttpRequest.newBuilder(URI.create(cluster.url(leader) + "/v1/kv?prefix=a")).build())
+            .statusCode());
+    // A malformed escape in a form-decoded parameter is a bad request, not a server error.
+    assertEquals(400, raw("GET /v1/kv/k?consistency=%Z HTTP/1.1"));
+    // No parameters at all scans every key from the start.
+    assertEquals(200, scan(leader, "limit=1").statusCode());
+    HttpResponse<String> everything = send(req(leader, "/v1/kv").GET().build());
+    assertEquals(200, everything.statusCode());
+    assertTrue(everything.body().startsWith("{\"kvs\":["), everything.body());
+  }
 }

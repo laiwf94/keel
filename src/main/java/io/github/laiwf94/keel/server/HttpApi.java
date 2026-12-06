@@ -26,11 +26,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -47,6 +50,7 @@ import java.util.regex.Pattern;
  *
  * <pre>
  * GET    /v1/kv/{key}[?consistency=linearizable|lease|stale]
+ * GET    /v1/kv?prefix=|start=&amp;end=[&amp;limit=&amp;page_token=&amp;keys_only=true&amp;consistency=]
  * PUT    /v1/kv/{key}        body = value; If-Match: "version" | If-None-Match: *
  * DELETE /v1/kv/{key}        If-Match: "version"
  * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq headers
@@ -85,6 +89,20 @@ public final class HttpApi implements AutoCloseable {
       System.setProperty(NO_DELAY_PROPERTY, "true");
     }
   }
+
+  /** Entries per scan page when the request does not say. */
+  static final int DEFAULT_SCAN_LIMIT = 1000;
+
+  static final int MAX_SCAN_LIMIT = 10_000;
+
+  /**
+   * Key and value bytes per scan page. One page holds at most one value beyond it, so a response
+   * stays under about 7 MiB of JSON even with base64.
+   */
+  static final long SCAN_PAGE_BYTES = 4L << 20;
+
+  private static final Set<String> SCAN_PARAMS =
+      Set.of("prefix", "start", "end", "limit", "page_token", "keys_only", "consistency");
 
   private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
   private static final Pattern VERSION = Pattern.compile("\"?(\\d{1,18})\"?");
@@ -308,6 +326,11 @@ public final class HttpApi implements AutoCloseable {
           "text/plain; version=0.0.4",
           metrics.render().getBytes(StandardCharsets.UTF_8));
     }
+    if (path.equals("/v1/kv")) {
+      authorize(ex, clientTokenHash);
+      requireMethod(method, "GET");
+      return scan(ex);
+    }
     if (path.startsWith("/v1/kv/")) {
       authorize(ex, clientTokenHash);
       String key = decodeKey(path.substring("/v1/kv/".length()));
@@ -406,29 +429,47 @@ public final class HttpApi implements AutoCloseable {
 
   /** Strict percent-decoding of a path segment into a valid UTF-8 key. */
   private static String decodeKey(String raw) throws BadRequest {
-    if (raw.isEmpty() || raw.length() > Command.MAX_KEY_BYTES * 3) {
+    if (raw.isEmpty()) {
       throw new BadRequest(400, "key must be 1 to " + Command.MAX_KEY_BYTES + " bytes");
+    }
+    return decodeKeyText(raw, "key");
+  }
+
+  /**
+   * Strict percent-decoding into valid UTF-8 that would make a valid key, or the empty string.
+   * Unlike form decoding, {@code +} stays a plus sign, as in a key's path.
+   */
+  private static String decodeKeyText(String raw, String what) throws BadRequest {
+    if (raw.isEmpty()) {
+      return raw;
+    }
+    if (raw.length() > Command.MAX_KEY_BYTES * 3) {
+      throw new BadRequest(400, what + " must be 1 to " + Command.MAX_KEY_BYTES + " bytes");
     }
     ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length());
     for (int i = 0; i < raw.length(); i++) {
       char c = raw.charAt(i);
       if (c == '%') {
         if (i + 2 >= raw.length()) {
-          throw new BadRequest(400, "bad percent-encoding in key");
+          throw new BadRequest(400, "bad percent-encoding in " + what);
         }
         int hi = Character.digit(raw.charAt(i + 1), 16);
         int lo = Character.digit(raw.charAt(i + 2), 16);
         if (hi < 0 || lo < 0) {
-          throw new BadRequest(400, "bad percent-encoding in key");
+          throw new BadRequest(400, "bad percent-encoding in " + what);
         }
         out.write(hi * 16 + lo);
         i += 2;
       } else if (c > 0x7f) {
-        throw new BadRequest(400, "key must be percent-encoded");
+        throw new BadRequest(400, what + " must be percent-encoded");
       } else {
         out.write(c);
       }
     }
+    return validKey(out.toByteArray(), what);
+  }
+
+  private static String validKey(byte[] utf8, String what) throws BadRequest {
     String key;
     try {
       key =
@@ -436,19 +477,33 @@ public final class HttpApi implements AutoCloseable {
               .newDecoder()
               .onMalformedInput(CodingErrorAction.REPORT)
               .onUnmappableCharacter(CodingErrorAction.REPORT)
-              .decode(ByteBuffer.wrap(out.toByteArray()))
+              .decode(ByteBuffer.wrap(utf8))
               .toString();
     } catch (CharacterCodingException e) {
-      throw new BadRequest(400, "key is not valid UTF-8");
+      throw new BadRequest(400, what + " is not valid UTF-8");
     }
     try {
       return Command.validateKey(key);
     } catch (IllegalArgumentException e) {
-      throw new BadRequest(400, e.getMessage());
+      throw new BadRequest(400, what.equals("key") ? e.getMessage() : what + ": " + e.getMessage());
     }
   }
 
+  /** The query parameters, form-decoded. */
   private static Map<String, String> query(HttpExchange ex) throws BadRequest {
+    Map<String, String> q = new LinkedHashMap<>();
+    for (Map.Entry<String, String> e : rawQuery(ex).entrySet()) {
+      try {
+        q.put(e.getKey(), java.net.URLDecoder.decode(e.getValue(), StandardCharsets.UTF_8));
+      } catch (IllegalArgumentException x) {
+        throw new BadRequest(400, "bad percent-encoding in " + e.getKey());
+      }
+    }
+    return q;
+  }
+
+  /** The query parameters with their values still percent-encoded. */
+  private static Map<String, String> rawQuery(HttpExchange ex) throws BadRequest {
     Map<String, String> q = new LinkedHashMap<>();
     String raw = ex.getRequestURI().getRawQuery();
     if (raw == null || raw.isEmpty()) {
@@ -461,17 +516,18 @@ public final class HttpApi implements AutoCloseable {
       int eq = part.indexOf('=');
       String k = eq < 0 ? part : part.substring(0, eq);
       String v = eq < 0 ? "" : part.substring(eq + 1);
-      q.put(k, java.net.URLDecoder.decode(v, StandardCharsets.UTF_8));
+      q.put(k, v);
     }
     return q;
   }
 
+  private static Consistency consistency(Map<String, String> query) throws BadRequest {
+    return Consistency.parse(query.getOrDefault("consistency", "linearizable"))
+        .orElseThrow(() -> new BadRequest(400, "consistency must be linearizable, lease or stale"));
+  }
+
   private Response get(HttpExchange ex, String key) throws BadRequest {
-    String c = query(ex).getOrDefault("consistency", "linearizable");
-    Consistency consistency =
-        Consistency.parse(c)
-            .orElseThrow(
-                () -> new BadRequest(400, "consistency must be linearizable, lease or stale"));
+    Consistency consistency = consistency(query(ex));
     ReadResult<Optional<KvMachine.Value>> r = await(loop.read(consistency, () -> kv.get(key)));
     return switch (r) {
       case ReadResult.Value<Optional<KvMachine.Value>> v -> {
@@ -489,6 +545,95 @@ public final class HttpApi implements AutoCloseable {
       case ReadResult.Failed<Optional<KvMachine.Value>> f ->
           Response.error(503, f.reason()).with("Retry-After", "1");
     };
+  }
+
+  /**
+   * Reads a range of keys in order: those beginning with {@code prefix}, those from {@code start}
+   * inclusive to {@code end} exclusive, or both at once. A page ends after {@code limit} entries or
+   * about {@link #SCAN_PAGE_BYTES}; {@code next_page_token} then continues it when sent back with
+   * the same range. Values are base64. Every page is a read at the requested consistency on its
+   * own, so a key written between two pages shows up if it sorts after the token.
+   */
+  private Response scan(HttpExchange ex) throws BadRequest {
+    Map<String, String> raw = rawQuery(ex);
+    for (String name : raw.keySet()) {
+      if (!SCAN_PARAMS.contains(name)) {
+        throw new BadRequest(400, "unknown parameter " + name);
+      }
+    }
+    Consistency consistency = consistency(query(ex));
+    String prefix = decodeKeyText(raw.getOrDefault("prefix", ""), "prefix");
+    String start = decodeKeyText(raw.getOrDefault("start", ""), "start");
+    String end = decodeKeyText(raw.getOrDefault("end", ""), "end");
+    KvMachine.Range range =
+        new KvMachine.Range(start, end.isEmpty() ? Optional.empty() : Optional.of(end), prefix);
+    int limit = DEFAULT_SCAN_LIMIT;
+    if (raw.containsKey("limit")) {
+      try {
+        limit = Integer.parseInt(raw.get("limit"));
+      } catch (NumberFormatException e) {
+        limit = 0;
+      }
+      if (limit < 1 || limit > MAX_SCAN_LIMIT) {
+        throw new BadRequest(400, "limit must be 1 to " + MAX_SCAN_LIMIT);
+      }
+    }
+    Optional<String> after = Optional.empty();
+    if (raw.containsKey("page_token")) {
+      byte[] token;
+      try {
+        token = Base64.getUrlDecoder().decode(raw.get("page_token"));
+      } catch (IllegalArgumentException e) {
+        throw new BadRequest(400, "invalid page_token");
+      }
+      if (token.length == 0) {
+        throw new BadRequest(400, "invalid page_token");
+      }
+      after = Optional.of(validKey(token, "page_token"));
+    }
+    String keysOnlyParam = raw.getOrDefault("keys_only", "false");
+    if (!keysOnlyParam.equals("true") && !keysOnlyParam.equals("false")) {
+      throw new BadRequest(400, "keys_only must be true or false");
+    }
+    boolean keysOnly = keysOnlyParam.equals("true");
+    int pageLimit = limit;
+    Optional<String> from = after;
+    ReadResult<KvMachine.Page> r =
+        await(
+            loop.read(
+                consistency, () -> kv.scan(range, from, pageLimit, SCAN_PAGE_BYTES, keysOnly)));
+    return switch (r) {
+      case ReadResult.Value<KvMachine.Page> v ->
+          scanResponse(v.value(), keysOnly)
+              .with("Keel-Applied-Index", Long.toString(v.appliedIndex()));
+      case ReadResult.NotLeader<KvMachine.Page> n -> redirect(ex, n.leaderHint());
+      case ReadResult.Failed<KvMachine.Page> f ->
+          Response.error(503, f.reason()).with("Retry-After", "1");
+    };
+  }
+
+  private static Response scanResponse(KvMachine.Page page, boolean keysOnly) {
+    Base64.Encoder base64 = Base64.getEncoder();
+    List<Map<String, Object>> kvs = new ArrayList<>(page.entries().size());
+    for (KvMachine.Entry e : page.entries()) {
+      Map<String, Object> m = new LinkedHashMap<>();
+      m.put("key", e.key());
+      if (!keysOnly) {
+        m.put("value", base64.encodeToString(e.value().bytes()));
+      }
+      m.put("version", e.value().version());
+      kvs.add(m);
+    }
+    Map<String, Object> body = fields("kvs", kvs, "more", page.more());
+    if (page.more()) {
+      String last = page.entries().get(page.entries().size() - 1).key();
+      body.put(
+          "next_page_token",
+          Base64.getUrlEncoder()
+              .withoutPadding()
+              .encodeToString(last.getBytes(StandardCharsets.UTF_8)));
+    }
+    return Response.json(200, body);
   }
 
   private Response put(HttpExchange ex, String key) throws BadRequest {

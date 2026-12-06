@@ -82,6 +82,15 @@ $ curl -s -X PUT -H 'Keel-Client: 4' -H 'Keel-Seq: 1' --data 1 localhost:8081/v1
 
 The Java client in `io.github.laiwf94.keel.client.KeelClient` does all of this for you: it follows redirects, keeps a session, and retries under the same sequence number. For HTTPS, pass `Optional.of(Tls.trusting(Path.of("ca.crt")))` as the last option to pin the cluster's CA.
 
+`GET /v1/kv` reads keys in order, a page at a time: `?prefix=app/` for the keys that begin with `app/`, `?start=a&end=m` for the keys from `a` up to but not including `m`. Keys sort by their UTF-8 bytes. A page holds up to `limit` keys (1,000 by default, at most 10,000) and about 4 MiB of data; when more follow, send `next_page_token` back as `page_token` with the same range. Values are base64, `keys_only=true` leaves them out, and `consistency` works as it does for single keys.
+
+```sh
+$ curl -s 'localhost:8081/v1/kv?prefix=app/&limit=2'
+{"kvs":[{"key":"app/name","value":"a2VlbA==","version":2},{"key":"app/port","value":"ODA4MQ==","version":3}],"more":true,"next_page_token":"YXBwL3BvcnQ"}
+$ curl -s 'localhost:8081/v1/kv?prefix=app/&limit=2&page_token=YXBwL3BvcnQ'
+{"kvs":[{"key":"app/tier","value":"d2Vi","version":4}],"more":false}
+```
+
 Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.
