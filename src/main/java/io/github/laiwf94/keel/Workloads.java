@@ -23,7 +23,10 @@ final class Workloads {
   /**
    * Writes unique keys from several clients until the duration ends, and appends every write the
    * cluster acknowledged to a file: {@code key, version, value} per line. Writes whose outcome is
-   * unknown are counted but not recorded, because the cluster never promised them.
+   * unknown are counted but not recorded, because the cluster never promised them. With {@code
+   * --stop-file}, the load also ends within about a second of that file appearing, so a script can
+   * keep it running for exactly as long as some other step takes; the duration stays an upper
+   * bound.
    */
   static int load(Main.Args a, PrintStream out)
       throws Main.UsageException, IOException, InterruptedException {
@@ -31,7 +34,8 @@ final class Workloads {
     int clients = a.integer("clients", 4);
     Path file = Path.of(a.get("out", "acked.log"));
     String prefix = a.get("prefix", "load");
-    long end = System.nanoTime() + duration.toNanos();
+    Optional<Path> stopFile = a.get("stop-file").map(Path::of);
+    AtomicLong end = new AtomicLong(System.nanoTime() + duration.toNanos());
     AtomicLong acked = new AtomicLong();
     AtomicLong unknown = new AtomicLong();
     AtomicLong errors = new AtomicLong();
@@ -46,6 +50,9 @@ final class Workloads {
       long started = System.nanoTime();
       while (threads.stream().anyMatch(Thread::isAlive)) {
         Thread.sleep(1_000);
+        if (stopFile.isPresent() && Files.exists(stopFile.get())) {
+          end.set(System.nanoTime());
+        }
         out.printf(
             "t=%ds acked=%d unknown=%d errors=%d%n",
             Duration.ofNanos(System.nanoTime() - started).toSeconds(),
@@ -62,7 +69,7 @@ final class Workloads {
   private static void loadLoop(
       KeelClient k,
       String keyPrefix,
-      long end,
+      AtomicLong end,
       BufferedWriter w,
       AtomicLong acked,
       AtomicLong unknown,
@@ -70,7 +77,7 @@ final class Workloads {
     try (k) {
       boolean session = false;
       long n = 0;
-      while (System.nanoTime() < end) {
+      while (System.nanoTime() - end.get() < 0) {
         try {
           if (!session) {
             k.openSession();

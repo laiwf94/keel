@@ -46,6 +46,7 @@ public final class Main {
         status                     show the node's view of the cluster
         members add <id> <peer> <client> | members remove <id>
         load                       write unique keys and record every acknowledged write
+                                   (--duration, --clients, --out, --prefix, --stop-file)
         verify                     read back every write recorded by load
         bench                      measure throughput and latency (--workloads write,read-linearizable,read-lease)
 

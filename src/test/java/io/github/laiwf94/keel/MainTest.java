@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,6 +11,7 @@ import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -76,6 +78,44 @@ class MainTest {
       long acked = Files.readAllLines(log).size();
       assertTrue(acked > 10, "only " + acked + " writes");
       assertEquals(0, run(env, "verify", "--in", log.toString()));
+      assertTrue(out().contains("lost=0"), out());
+
+      // A stop file ends a long load early, and every write it acknowledged reads back.
+      Path stop = tmp.resolve("stop");
+      Path stopped = tmp.resolve("stopped.log");
+      Thread stopper =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try {
+                      Thread.sleep(1_500);
+                      Files.writeString(stop, "");
+                    } catch (IOException | InterruptedException e) {
+                      throw new IllegalStateException(e);
+                    }
+                  });
+      long began = System.nanoTime();
+      assertEquals(
+          0,
+          run(
+              env,
+              "load",
+              "--duration",
+              "60s",
+              "--clients",
+              "2",
+              "--prefix",
+              "stopped",
+              "--stop-file",
+              stop.toString(),
+              "--out",
+              stopped.toString()));
+      stopper.join();
+      Duration took = Duration.ofNanos(System.nanoTime() - began);
+      assertTrue(took.compareTo(Duration.ofSeconds(20)) < 0, "the stop file was ignored: " + took);
+      assertTrue(out().contains("load done: acked="), out());
+      assertFalse(Files.readAllLines(stopped).isEmpty(), "nothing was written before the stop");
+      assertEquals(0, run(env, "verify", "--in", stopped.toString()));
       assertTrue(out().contains("lost=0"), out());
       Files.writeString(log, "never-written\t1\tx\n", java.nio.file.StandardOpenOption.APPEND);
       assertEquals(1, run(env, "verify", "--in", log.toString()));

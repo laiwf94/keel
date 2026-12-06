@@ -1,0 +1,48 @@
+# TLS everywhere on top of docker-compose.yml: peers speak mutual TLS 1.3, the client API is
+# HTTPS, and each node holds its own cluster secret so the secret can rotate node by node.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --wait
+#
+# KEEL_TLS_DIR holds one directory per node (n1, n2, n3), each with node.crt, node.key and ca.crt,
+# mounted read-only at /tls. Replace the files there (write, then rename) and the node picks them
+# up within a second without a restart. Every certificate must name localhost and 127.0.0.1, the
+# client addresses and the health check's address. KEEL1_SECRET..KEEL3_SECRET are each node's
+# current secret and KEEL1_NEXT_SECRET..KEEL3_NEXT_SECRET its next one during a rotation; changing
+# one and running "up -d" for that service restarts only that node. KEEL1_CLUSTER_ID..
+# KEEL3_CLUSTER_ID pin a node's cluster id. examples/tls-demo.sh drives all of this.
+
+x-tls-health: &tls-health
+  test: ["CMD", "java", "-XX:TieredStopAtLevel=1", "-jar", "/app/keel.jar", "status",
+         "--endpoints", "https://127.0.0.1:8080", "--tls-ca", "/tls/ca.crt",
+         "--timeout", "1s", "--retry-for", "1s"]
+
+x-tls-env: &tls-env
+  KEEL_TLS_CERT: /tls/node.crt
+  KEEL_TLS_KEY: /tls/node.key
+  KEEL_TLS_CA: /tls/ca.crt
+
+services:
+  keel1:
+    healthcheck: *tls-health
+    environment:
+      <<: *tls-env
+      KEEL_SECRET: ${KEEL1_SECRET:?set KEEL1_SECRET}
+      KEEL_NEXT_SECRET: ${KEEL1_NEXT_SECRET:-}
+      KEEL_CLUSTER_ID: ${KEEL1_CLUSTER_ID:-}
+    volumes: ["${KEEL_TLS_DIR:?set KEEL_TLS_DIR}/n1:/tls:ro"]
+  keel2:
+    healthcheck: *tls-health
+    environment:
+      <<: *tls-env
+      KEEL_SECRET: ${KEEL2_SECRET:?set KEEL2_SECRET}
+      KEEL_NEXT_SECRET: ${KEEL2_NEXT_SECRET:-}
+      KEEL_CLUSTER_ID: ${KEEL2_CLUSTER_ID:-}
+    volumes: ["${KEEL_TLS_DIR:?set KEEL_TLS_DIR}/n2:/tls:ro"]
+  keel3:
+    healthcheck: *tls-health
+    environment:
+      <<: *tls-env
+      KEEL_SECRET: ${KEEL3_SECRET:?set KEEL3_SECRET}
+      KEEL_NEXT_SECRET: ${KEEL3_NEXT_SECRET:-}
+      KEEL_CLUSTER_ID: ${KEEL3_CLUSTER_ID:-}
+    volumes: ["${KEEL_TLS_DIR:?set KEEL_TLS_DIR}/n3:/tls:ro"]

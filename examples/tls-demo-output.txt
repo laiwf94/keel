@@ -1,0 +1,69 @@
+
+== creating CA one and a certificate for each node
+
+== starting three nodes with TLS on every connection
+node role           term  leader  applied  cluster_id
+n1   follower       1     n2      1        eb0b0bae2219383f22bc172bc34915c6
+n2   leader         1     n2      1        eb0b0bae2219383f22bc172bc34915c6
+n3   follower       1     n2      1        eb0b0bae2219383f22bc172bc34915c6
+every node serves HTTPS with a certificate from CA one; plain HTTP is refused
+
+== write load: 4 clients until both rotations are done, every acknowledged write recorded
+
+== moving to CA two without a restart
+1/3 every node trusts CA one and CA two
+2/3 every node serves a certificate from CA two
+3/3 every node trusts only CA two
+n1: reloads=3 failures=0 expires_in=172797s
+n2: reloads=3 failures=0 expires_in=172797s
+n3: reloads=3 failures=0 expires_in=172797s
+t=7s acked=3321 unknown=0 errors=0
+
+== rotating the cluster secret, round 1: each node in turn adds the new secret as its next
+n1 restarted with the next secret and caught up
+n2 restarted with the next secret and caught up
+n3 restarted with the next secret and caught up
+node role           term  leader  applied  cluster_id
+n1   leader         2     n1      26889    eb0b0bae2219383f22bc172bc34915c6
+n2   follower       2     n1      26968    eb0b0bae2219383f22bc172bc34915c6
+n3   follower       2     n1      27042    eb0b0bae2219383f22bc172bc34915c6
+
+== rotating the cluster secret, round 2: each node in turn makes the new secret current
+n1 restarted with only the new secret and caught up
+n2 restarted with only the new secret and caught up
+n3 restarted with only the new secret and caught up
+node role           term  leader  applied  cluster_id
+n1   leader         5     n1      50727    eb0b0bae2219383f22bc172bc34915c6
+n2   follower       5     n1      50792    eb0b0bae2219383f22bc172bc34915c6
+n3   follower       5     n1      50838    eb0b0bae2219383f22bc172bc34915c6
+t=55s acked=50378 unknown=0 errors=0
+load done: acked=51511 unknown=0 errors=0
+every write succeeded: acked=51511 unknown=0 errors=0
+
+== reading back all 51511 writes with linearizable reads
+verify: checked=51511 present=51511 lost=0
+a client that trusts only CA one is refused: keel: gave up: cannot reach https://localhost:8081: (certificate_unknown) PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target
+
+== cluster identity: a data directory from another cluster
+this cluster: eb0b0bae2219383f22bc172bc34915c6
+another cluster, same secret and CA, cluster name "other": 72e60fcdc329e9cd54ac1c58a1ffbaef
+
+== starting n3 on the copied data directory
+n1 and n2 refused n3 14 times at the handshake
+a write through n1 and n2: acknowledged
+node role           term  leader  applied  cluster_id
+n1   leader         5     n1      51521    eb0b0bae2219383f22bc172bc34915c6
+n2   follower       5     n1      51521    eb0b0bae2219383f22bc172bc34915c6
+n3   pre_candidate  1     -       0        72e60fcdc329e9cd54ac1c58a1ffbaef
+n3 keeps the other cluster's id, follows no leader and got none of this cluster's writes
+
+== starting n3 on the copied data directory with its cluster id pinned
+n3 exited with code 1: keel: /data belongs to cluster 72e60fcdc329e9cd54ac1c58a1ffbaef, not eb0b0bae2219383f22bc172bc34915c6
+
+== starting n3 on its own data directory again, with its cluster id pinned
+node role           term  leader  applied  cluster_id
+n1   leader         5     n1      51521    eb0b0bae2219383f22bc172bc34915c6
+n2   follower       5     n1      51521    eb0b0bae2219383f22bc172bc34915c6
+n3   follower       5     n1      51521    eb0b0bae2219383f22bc172bc34915c6
+
+== PASS: certificates, CA and cluster secret rotated under load with no failed write and none lost; a node from another cluster was refused at the handshake and at startup

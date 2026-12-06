@@ -105,3 +105,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Leader kill and partition on the compose cluster
         run: examples/demo.sh
+      # TLS everywhere: certificates, CA and cluster secret rotate under load with no failed write,
+      # and a node copied from another cluster is refused at the handshake and at startup.
+      - name: TLS rotation and cluster identity on the compose cluster
+        run: examples/tls-demo.sh
