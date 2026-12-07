@@ -813,6 +813,8 @@ public final class HttpApi implements AutoCloseable {
       case SESSION_EXPIRED -> Response.error(410, "session expired; register a new one");
       case STALE -> Response.error(409, "request is older than one this session already completed");
       case INVALID -> Response.error(400, "invalid command");
+      case COMPARE_FAILED ->
+          Response.json(412, fields("error", "compare failed", "failed_compare", r.version()));
     };
   }
 

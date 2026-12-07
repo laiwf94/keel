@@ -12,7 +12,9 @@ import java.io.IOException;
  * @param status what happened
  * @param version for {@code OK} writes, the key's new version (the log index of the write); for
  *     {@code OK} deletes, the version that was removed (0 if the key was absent); for {@code
- *     CONFLICT}, the key's current version; for {@code REGISTER}, the new client id
+ *     CONFLICT}, the key's current version; for {@code REGISTER}, the new client id; for an {@code
+ *     OK} transaction, the log index at which its writes applied; for {@code COMPARE_FAILED}, the
+ *     position of the first clause that did not hold
  */
 public record Result(Status status, long version) {
   public enum Status {
@@ -24,7 +26,12 @@ public record Result(Status status, long version) {
     /** The request is older than one the session already completed; nothing changed. */
     STALE(3),
     /** The command bytes did not decode; nothing changed. */
-    INVALID(4);
+    INVALID(4),
+    /**
+     * A clause of a transaction did not hold; nothing changed. The version field is the position,
+     * from 0, of the first clause that failed.
+     */
+    COMPARE_FAILED(5);
 
     private final int code;
 

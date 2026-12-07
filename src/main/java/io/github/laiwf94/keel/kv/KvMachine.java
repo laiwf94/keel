@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -38,6 +39,10 @@ import java.util.TreeSet;
  * an {@code EXPIRE} command, which the leader proposes when deadlines have passed, removes at most
  * the number of keys it names, earliest deadline first, so no single entry of the log takes long to
  * apply however many keys expire at once.
+ *
+ * <p>A transaction ({@code TXN}) checks all its clauses against the store before it, then applies
+ * all its writes at its own index, or none of them, within one call to {@link #apply}. Nothing else
+ * runs on the machine in between, so no reader sees part of it.
  */
 public final class KvMachine implements StateMachine {
   /**
@@ -241,6 +246,9 @@ public final class KvMachine implements StateMachine {
   }
 
   private Result write(long index, Command c) {
+    if (c.op() == Command.Op.TXN) {
+      return txn(index, c);
+    }
     Value stored = data.get(c.key());
     Value current = live(stored);
     long currentVersion = current == null ? 0 : current.version();
@@ -264,6 +272,45 @@ public final class KvMachine implements StateMachine {
       data.put(c.key(), new Value(c.value(), index));
     }
     return new Result(Result.Status.OK, index);
+  }
+
+  /**
+   * Checks every clause against the store as it is, then applies every write at {@code index}. A
+   * transaction's keys are distinct, so the order of its writes does not matter.
+   */
+  private Result txn(long index, Command c) {
+    List<Command.Compare> compares = c.compares();
+    for (int i = 0; i < compares.size(); i++) {
+      if (!holds(compares.get(i))) {
+        return new Result(Result.Status.COMPARE_FAILED, i);
+      }
+    }
+    for (Command.Mutation m : c.mutations()) {
+      Value stored = data.get(m.key());
+      if (stored != null && stored.expiresAt() != 0) {
+        deadlines.remove(new Deadline(stored.expiresAt(), m.key()));
+      }
+      if (m.delete()) {
+        data.remove(m.key());
+      } else if (m.ttlMs() > 0) {
+        long at = clock + m.ttlMs();
+        data.put(m.key(), new Expiring(m.value(), index, at));
+        deadlines.add(new Deadline(at, m.key()));
+      } else {
+        data.put(m.key(), new Value(m.value(), index));
+      }
+    }
+    return new Result(Result.Status.OK, index);
+  }
+
+  private boolean holds(Command.Compare cmp) {
+    Value current = live(data.get(cmp.key()));
+    if (cmp.target() == Command.Target.VERSION) {
+      long version = current == null ? 0 : current.version();
+      return cmp.relation().holds(Long.compare(version, cmp.version()));
+    }
+    return current != null
+        && cmp.relation().holds(Arrays.compareUnsigned(current.bytes(), cmp.value()));
   }
 
   /** {@code v} if it is present and its deadline, if any, is still ahead of the clock. */
