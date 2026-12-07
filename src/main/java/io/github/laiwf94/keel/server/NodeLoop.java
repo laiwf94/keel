@@ -34,7 +34,8 @@ import java.util.function.Supplier;
  * learns how much real time has passed, which keeps lease reads safe across pauses.
  *
  * <p>If storage fails the loop stops and calls the fatal handler: a node that cannot persist must
- * not keep talking to its peers.
+ * not keep talking to its peers. A failure caused by {@link #close()} interrupting a task, such as
+ * an fsync, is the end of a clean stop and is only logged.
  */
 public final class NodeLoop implements AutoCloseable {
   /** Loop settings: tick length, queue capacity and the most tasks run per round. */
@@ -344,14 +345,26 @@ public final class NodeLoop implements AutoCloseable {
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-    } catch (RuntimeException | Error e) {
-      running = false;
-      log.error("fatal", "error", e.toString());
-      onFatal.run();
+    } catch (RuntimeException e) {
+      if (running) {
+        fatal(e);
+      } else {
+        // close() interrupted a task, typically an fsync, whose channel the interrupt closed. The
+        // batch it was writing was never acknowledged, so this is the end of a clean stop.
+        log.info("stopped_mid_task", "error", e.toString());
+      }
+    } catch (Error e) {
+      fatal(e);
     } finally {
       completeOutcomes();
       failTransfers();
     }
+  }
+
+  private void fatal(Throwable e) {
+    running = false;
+    log.error("fatal", "error", e.toString());
+    onFatal.run();
   }
 
   private void completeOutcomes() {

@@ -233,8 +233,49 @@ class NodeLoopTest {
     n.receive(new Message.VoteRequest("n2", "n1", 1, 0, 0, false));
   }
 
+  /**
+   * Closing a node whose loop is inside an fsync interrupts it, and the interrupted sync throws, as
+   * {@code FileChannel.force} does with ClosedByInterruptException. That is a clean stop, not a
+   * storage failure: the command line's fatal handler would halt the JVM with exit code 70 (#88).
+   */
+  @Test
+  void closingDuringAnFsyncIsNotAFatalStorageError() throws Exception {
+    CountDownLatch inSync = new CountDownLatch(1);
+    java.util.concurrent.atomic.AtomicInteger fatals =
+        new java.util.concurrent.atomic.AtomicInteger();
+    StallingStorage disk =
+        new StallingStorage() {
+          @Override
+          public void sync() {
+            if (stallMs > 0) {
+              inSync.countDown();
+              try {
+                Thread.sleep(60_000);
+              } catch (InterruptedException e) {
+                throw new io.github.laiwf94.keel.storage.StorageException(
+                    "sync failed: " + new java.nio.channels.ClosedByInterruptException(), e);
+              }
+            }
+            super.sync();
+          }
+        };
+    NodeLoop n = loop("n1", config(1), disk, fatals::incrementAndGet);
+    await(() -> n.status().role() == RaftNode.Role.LEADER);
+    disk.stallMs = 1;
+    var pending = n.propose(put("k", "v"));
+    assertTrue(inSync.await(5, TimeUnit.SECONDS));
+    n.close();
+    assertFalse(n.isRunning());
+    assertEquals(0, fatals.get());
+    String out = logs.toString(StandardCharsets.UTF_8);
+    assertTrue(out.contains("stopped_mid_task"), out);
+    assertFalse(out.contains("\"fatal\""), out);
+    // The write was never acknowledged.
+    assertFalse(pending.isDone() && pending.get() instanceof Outcome.Applied);
+  }
+
   /** Memory storage whose next sync with something to write can be made to hang. */
-  static final class StallingStorage implements Storage {
+  static class StallingStorage implements Storage {
     final MemStorage inner = new MemStorage();
     volatile long stallMs;
     final CountDownLatch stalled = new CountDownLatch(1);
