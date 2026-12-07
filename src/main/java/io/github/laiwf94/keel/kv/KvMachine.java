@@ -15,7 +15,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * The replicated key-value store, with client sessions for exactly-once writes (thesis section
@@ -29,16 +31,31 @@ import java.util.TreeMap;
  *
  * <p>Keys are kept sorted in {@link #KEY_ORDER}, the order of their UTF-8 bytes, so ranges and
  * prefixes can be read in order and in pages with {@link #scan}.
+ *
+ * <p>A key written with a time to live gets a deadline on the same replicated clock: the clock at
+ * the write plus the TTL. Once the clock reaches the deadline the key is gone for every read and
+ * write, at the same log index on every replica. Removing it from memory is separate and bounded:
+ * an {@code EXPIRE} command, which the leader proposes when deadlines have passed, removes at most
+ * the number of keys it names, earliest deadline first, so no single entry of the log takes long to
+ * apply however many keys expire at once.
  */
 public final class KvMachine implements StateMachine {
-  /** A stored value and its version, which is the log index of the write that set it. */
-  public static final class Value {
+  /**
+   * A stored value and its version, which is the log index of the write that set it. A value with a
+   * deadline is an instance of a subclass, so keys without a TTL pay nothing for the field.
+   */
+  public static class Value {
     private final byte[] bytes;
     private final long version;
 
     Value(byte[] bytes, long version) {
       this.bytes = bytes;
       this.version = version;
+    }
+
+    /** The replicated time at which the key expires, or 0 if it does not. */
+    public long expiresAt() {
+      return 0;
     }
 
     /** The stored bytes. Callers must not modify them. */
@@ -50,6 +67,26 @@ public final class KvMachine implements StateMachine {
       return version;
     }
   }
+
+  private static final class Expiring extends Value {
+    private final long expiresAt;
+
+    Expiring(byte[] bytes, long version, long expiresAt) {
+      super(bytes, version);
+      this.expiresAt = expiresAt;
+    }
+
+    @Override
+    public long expiresAt() {
+      return expiresAt;
+    }
+  }
+
+  /** A key's deadline, in the order keys expire: by time, then by key. */
+  private record Deadline(long at, String key) {}
+
+  private static final Comparator<Deadline> DEADLINE_ORDER =
+      Comparator.comparingLong(Deadline::at).thenComparing(Deadline::key, KvMachine::compareKeys);
 
   /** A key and its value, as returned by {@link #scan}. */
   public record Entry(String key, Value value) {}
@@ -139,6 +176,9 @@ public final class KvMachine implements StateMachine {
   private final long sessionTimeoutMs;
   private final int maxSessions;
   private final TreeMap<String, Value> data = new TreeMap<>(KEY_ORDER);
+  // One entry for every stored key with a TTL, including keys whose deadline has passed and that
+  // an EXPIRE has not removed yet.
+  private final TreeSet<Deadline> deadlines = new TreeSet<>(DEADLINE_ORDER);
   // Access order: the first session is always the one used least recently. Because the clock
   // only moves forward, that is also the one that expires first.
   private final LinkedHashMap<Long, Session> sessions = new LinkedHashMap<>(16, 0.75f, true);
@@ -166,6 +206,9 @@ public final class KvMachine implements StateMachine {
   }
 
   private Result execute(long index, Command c) {
+    if (c.op() == Command.Op.EXPIRE) {
+      return new Result(Result.Status.OK, removeExpired(c.maxExpired()));
+    }
     if (c.op() == Command.Op.REGISTER) {
       sessions.put(index, new Session(0, clock, null));
       while (sessions.size() > maxSessions) {
@@ -198,17 +241,44 @@ public final class KvMachine implements StateMachine {
   }
 
   private Result write(long index, Command c) {
-    Value current = data.get(c.key());
+    Value stored = data.get(c.key());
+    Value current = live(stored);
     long currentVersion = current == null ? 0 : current.version();
     if (c.expectedVersion() != Command.ANY_VERSION && c.expectedVersion() != currentVersion) {
       return new Result(Result.Status.CONFLICT, currentVersion);
     }
-    if (c.op() == Command.Op.PUT) {
-      data.put(c.key(), new Value(c.value(), index));
-      return new Result(Result.Status.OK, index);
+    if (stored != null && stored.expiresAt() != 0) {
+      deadlines.remove(new Deadline(stored.expiresAt(), c.key()));
     }
-    data.remove(c.key());
-    return new Result(Result.Status.OK, currentVersion);
+    if (c.op() == Command.Op.DELETE) {
+      data.remove(c.key());
+      return new Result(Result.Status.OK, currentVersion);
+    }
+    if (c.op() == Command.Op.PUT_TTL) {
+      // clock + ttl cannot overflow: the clock is a leader's wall-clock time in milliseconds and
+      // the TTL at most ten years.
+      long at = clock + c.ttlMs();
+      data.put(c.key(), new Expiring(c.value(), index, at));
+      deadlines.add(new Deadline(at, c.key()));
+    } else {
+      data.put(c.key(), new Value(c.value(), index));
+    }
+    return new Result(Result.Status.OK, index);
+  }
+
+  /** {@code v} if it is present and its deadline, if any, is still ahead of the clock. */
+  private Value live(Value v) {
+    return v == null || v.expiresAt() == 0 || v.expiresAt() > clock ? v : null;
+  }
+
+  /** Removes up to {@code max} keys whose deadline has passed, earliest first; returns how many. */
+  private int removeExpired(int max) {
+    int removed = 0;
+    while (removed < max && !deadlines.isEmpty() && deadlines.first().at() <= clock) {
+      data.remove(deadlines.pollFirst().key());
+      removed++;
+    }
+    return removed;
   }
 
   private void expireSessions() {
@@ -222,12 +292,32 @@ public final class KvMachine implements StateMachine {
     }
   }
 
+  /** The key's value, unless it is absent or has expired by the replicated clock. */
   public Optional<Value> get(String key) {
-    return Optional.ofNullable(data.get(key));
+    return Optional.ofNullable(live(data.get(key)));
   }
 
+  /** Keys held in memory, including expired keys that no {@code EXPIRE} has removed yet. */
   public int size() {
     return data.size();
+  }
+
+  /** Keys held in memory that have a TTL, whether or not it has run out. */
+  public int expiringCount() {
+    return deadlines.size();
+  }
+
+  /** The replicated clock: the latest leader timestamp applied, in milliseconds. */
+  public long clock() {
+    return clock;
+  }
+
+  /**
+   * The earliest deadline of a key still held in memory, if any. Once it is at or before the
+   * leader's clock, an {@code EXPIRE} has keys to remove.
+   */
+  public OptionalLong nextDeadline() {
+    return deadlines.isEmpty() ? OptionalLong.empty() : OptionalLong.of(deadlines.first().at());
   }
 
   /**
@@ -235,7 +325,8 @@ public final class KvMachine implements StateMachine {
    * limit} entries. A page also stops before an entry that would take the key and value bytes past
    * {@code maxBytes}, unless it is the first, so one page never holds more than one large value
    * beyond the budget. With {@code keysOnly}, values do not count against the budget. Entries share
-   * the stored values; nothing is copied, so a page costs a few references per key.
+   * the stored values; nothing is copied, so a page costs a few references per key. Expired keys
+   * that are still held in memory are skipped.
    */
   public Page scan(
       Range range, Optional<String> after, int limit, long maxBytes, boolean keysOnly) {
@@ -256,6 +347,9 @@ public final class KvMachine implements StateMachine {
       Map.Entry<String, Value> e = it.next();
       if (!inRange(range, e.getKey())) {
         return new Page(out, false);
+      }
+      if (live(e.getValue()) == null) {
+        continue;
       }
       long size = (long) e.getKey().length() + (keysOnly ? 0 : e.getValue().bytes().length);
       if (out.size() == limit || (!out.isEmpty() && bytes + size > maxBytes)) {
@@ -281,8 +375,10 @@ public final class KvMachine implements StateMachine {
   }
 
   /**
-   * Writes the state as a stream: the clock, the keys in order, then the sessions. Records are
-   * buffered and flushed every 64 KiB, so the serialized state is never held in memory at once.
+   * Writes the state as a stream: the clock, the keys in order, the sessions, then the deadlines of
+   * keys with a TTL as key and time. Records are buffered and flushed every 64 KiB, so the
+   * serialized state is never held in memory at once. The deadlines come last so that a snapshot
+   * written before TTLs, which ends after the sessions, still restores.
    */
   @Override
   public void snapshot(OutputStream out) throws IOException {
@@ -303,6 +399,13 @@ public final class KvMachine implements StateMachine {
       if (s.lastResult != null) {
         s.lastResult.writeTo(w);
       }
+      if (w.size() >= FLUSH) {
+        w.drainTo(out);
+      }
+    }
+    w.writeInt(deadlines.size());
+    for (Deadline d : deadlines) {
+      w.writeString(d.key()).writeLong(d.at());
       if (w.size() >= FLUSH) {
         w.drainTo(out);
       }
@@ -335,11 +438,27 @@ public final class KvMachine implements StateMachine {
       Result last = r.readBoolean() ? Result.readFrom(r) : null;
       newSessions.put(id, new Session(seq, active, last));
     }
+    TreeSet<Deadline> newDeadlines = new TreeSet<>(DEADLINE_ORDER);
+    if (!r.atEnd()) {
+      int d = r.readCount(newData.size());
+      for (int i = 0; i < d; i++) {
+        String key = r.readString(Command.MAX_KEY_BYTES);
+        long at = r.readNonNegativeLong();
+        Value v = newData.get(key);
+        if (v == null || v.expiresAt() != 0) {
+          throw new CodecException("deadline for a missing or repeated key");
+        }
+        newData.put(key, new Expiring(v.bytes(), v.version(), at));
+        newDeadlines.add(new Deadline(at, key));
+      }
+    }
     r.expectEnd();
     clock = newClock;
     data.clear();
     data.putAll(newData);
     sessions.clear();
     sessions.putAll(newSessions);
+    deadlines.clear();
+    deadlines.addAll(newDeadlines);
   }
 }

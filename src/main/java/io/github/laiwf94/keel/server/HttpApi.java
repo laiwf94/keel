@@ -637,11 +637,37 @@ public final class HttpApi implements AutoCloseable {
   }
 
   private Response put(HttpExchange ex, String key) throws BadRequest {
+    long ttlMs = ttl(query(ex));
     byte[] value = readBody(ex, Command.MAX_VALUE_BYTES);
     Session s = session(ex);
     long expected = expectedVersion(ex, true);
-    Command c = Command.put(now(), s.client(), s.seq(), key, value, expected);
+    Command c =
+        ttlMs == 0
+            ? Command.put(now(), s.client(), s.seq(), key, value, expected)
+            : Command.putWithTtl(now(), s.client(), s.seq(), key, value, expected, ttlMs);
     return writeOutcome(ex, await(loop.propose(c.encode())), "version");
+  }
+
+  /** The {@code ttl_ms} parameter of a put, or 0 without one; nothing else is accepted. */
+  private static long ttl(Map<String, String> query) throws BadRequest {
+    for (String name : query.keySet()) {
+      if (!name.equals("ttl_ms")) {
+        throw new BadRequest(400, "unknown parameter " + name);
+      }
+    }
+    String raw = query.get("ttl_ms");
+    if (raw == null) {
+      return 0;
+    }
+    try {
+      long ttl = Long.parseLong(raw);
+      if (ttl >= 1 && ttl <= Command.MAX_TTL_MS && raw.equals(Long.toString(ttl))) {
+        return ttl;
+      }
+    } catch (NumberFormatException e) {
+      // Reported below.
+    }
+    throw new BadRequest(400, "ttl_ms must be 1 to " + Command.MAX_TTL_MS);
   }
 
   private Response delete(HttpExchange ex, String key) throws BadRequest {

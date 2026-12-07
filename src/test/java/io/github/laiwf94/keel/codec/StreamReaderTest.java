@@ -82,4 +82,34 @@ class StreamReaderTest {
     byte[] partial = new ByteWriter().writeInt(1 << 20).writeRaw(new byte[200 << 10]).toByteArray();
     assertThrows(CodecException.class, () -> reader(partial).readBytes(2 << 20));
   }
+
+  @Test
+  void atEndKeepsTheByteItReadsAhead() throws IOException {
+    byte[] b =
+        new ByteWriter().writeByte(7).writeLong(-3).writeInt(9).writeString("x").toByteArray();
+    for (InputStream in : new InputStream[] {new ByteArrayInputStream(b), trickle(b)}) {
+      StreamReader r = new StreamReader(in);
+      assertFalse(r.atEnd());
+      assertFalse(r.atEnd());
+      assertEquals(7, r.readByte());
+      assertFalse(r.atEnd());
+      assertEquals(-3, r.readLong());
+      assertFalse(r.atEnd());
+      assertEquals(9, r.readInt());
+      assertFalse(r.atEnd());
+      assertEquals("x", r.readString(10));
+      assertTrue(r.atEnd());
+      assertTrue(r.atEnd());
+      r.expectEnd();
+    }
+    StreamReader r = reader(new byte[] {1, 2});
+    assertFalse(r.atEnd());
+    assertThrows(CodecException.class, () -> r.readInt());
+    StreamReader s = reader(new byte[] {1});
+    assertFalse(s.atEnd());
+    assertThrows(CodecException.class, s::expectEnd);
+    StreamReader t = reader(new byte[] {0, 0, 0, 1, 42});
+    assertFalse(t.atEnd());
+    assertArrayEquals(new byte[] {42}, t.readBytes(5));
+  }
 }

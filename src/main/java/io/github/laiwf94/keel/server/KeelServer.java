@@ -75,9 +75,13 @@ public final class KeelServer implements AutoCloseable {
   private final NodeLoop loop;
   private final HttpApi http;
   private final Optional<TlsReloader> tlsReloader;
+  private final TtlSweeper sweeper;
   private final Log log;
   private final Duration handoffTimeout;
   private boolean closed;
+
+  /** How often a leader checks for keys whose TTL has run out. */
+  static final Duration TTL_SWEEP_INTERVAL = Duration.ofMillis(100);
 
   private KeelServer(
       FileStorage storage,
@@ -85,6 +89,7 @@ public final class KeelServer implements AutoCloseable {
       NodeLoop loop,
       HttpApi http,
       Optional<TlsReloader> tlsReloader,
+      TtlSweeper sweeper,
       Log log,
       Duration handoffTimeout) {
     this.storage = storage;
@@ -92,6 +97,7 @@ public final class KeelServer implements AutoCloseable {
     this.loop = loop;
     this.http = http;
     this.tlsReloader = tlsReloader;
+    this.sweeper = sweeper;
     this.log = log;
     this.handoffTimeout = handoffTimeout;
   }
@@ -259,6 +265,8 @@ public final class KeelServer implements AutoCloseable {
                   c.requestTimeout(),
                   handoffTimeout(c.raft(), c.loop()),
                   Clock.systemUTC()));
+      TtlSweeper sweeper =
+          new TtlSweeper(loop, kv, Clock.systemUTC(), TTL_SWEEP_INTERVAL, log, metrics);
       if (storage.tornBytesDropped() > 0) {
         log.warn("torn_tail", "bytes_dropped", storage.tornBytesDropped());
       }
@@ -267,6 +275,7 @@ public final class KeelServer implements AutoCloseable {
       transport.start();
       loop.start();
       http.start();
+      sweeper.start();
       reloader.ifPresent(TlsReloader::start);
       log.info(
           "listening",
@@ -281,7 +290,14 @@ public final class KeelServer implements AutoCloseable {
           "cluster_id",
           cluster);
       return new KeelServer(
-          storage, transport, loop, http, reloader, log, handoffTimeout(c.raft(), c.loop()));
+          storage,
+          transport,
+          loop,
+          http,
+          reloader,
+          sweeper,
+          log,
+          handoffTimeout(c.raft(), c.loop()));
     } catch (IOException | RuntimeException e) {
       if (loop != null) {
         loop.close();
@@ -367,6 +383,7 @@ public final class KeelServer implements AutoCloseable {
     closed = true;
     log.info("stopping");
     tlsReloader.ifPresent(TlsReloader::close);
+    sweeper.close();
     http.close();
     transport.close();
     loop.close();

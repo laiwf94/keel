@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.laiwf94.keel.kv.KvMachine;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -137,6 +138,69 @@ class HttpApiTest {
             req(leader, "/v1/kv/veg").method("HEAD", HttpRequest.BodyPublishers.noBody()).build(),
             HttpResponse.BodyHandlers.discarding());
     assertEquals(200, head.statusCode());
+  }
+
+  /** The key's size and TTL count in the node's state machine, read on its event loop. */
+  long[] held(String node, String key) throws Exception {
+    KeelServer s = cluster.servers.get(node);
+    KvMachine kv = (KvMachine) s.loop().machine();
+    ReadResult<long[]> r =
+        s.loop()
+            .read(
+                Consistency.STALE,
+                () -> new long[] {kv.size(), kv.expiringCount(), kv.get(key).isPresent() ? 1 : 0})
+            .get(5, java.util.concurrent.TimeUnit.SECONDS);
+    if (r instanceof ReadResult.Value<long[]> v) {
+      return v.value();
+    }
+    throw new AssertionError("read failed: " + r);
+  }
+
+  @Test
+  void aKeyWithATtlExpiresOnEveryNodeThroughTheLog() throws Exception {
+    HttpResponse<String> p = put("lease-holder?ttl_ms=300", "me");
+    assertEquals(200, p.statusCode(), p.body());
+    assertEquals(200, put("lease-plain", "stays").statusCode());
+    assertEquals("me", get(leader, "lease-holder").body());
+    // The leader's sweeper proposes an EXPIRE once the deadline passes; every node applies it and
+    // frees the key, so it disappears from reads everywhere and from memory on every replica.
+    long deadline = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos();
+    for (String node : cluster.servers.keySet()) {
+      while (held(node, "lease-holder")[1] != 0) {
+        assertTrue(System.nanoTime() < deadline, "not swept on " + node);
+        Thread.sleep(10);
+      }
+      assertEquals(0, held(node, "lease-holder")[2]);
+      assertEquals(1, held(node, "lease-plain")[2]);
+    }
+    assertEquals(404, get(leader, "lease-holder").statusCode());
+    assertEquals("stays", get(leader, "lease-plain").body());
+    // A plain put over a key with a TTL clears it.
+    assertEquals(200, put("lease-cleared?ttl_ms=200", "a").statusCode());
+    assertEquals(200, put("lease-cleared", "b").statusCode());
+    Thread.sleep(400);
+    assertEquals("b", get(leader, "lease-cleared").body());
+  }
+
+  @Test
+  void badTtlsAreRefused() throws Exception {
+    for (String q :
+        new String[] {
+          "ttl_ms=0",
+          "ttl_ms=-5",
+          "ttl_ms=abc",
+          "ttl_ms=",
+          "ttl_ms=010",
+          "ttl_ms=%2B10",
+          "ttl_ms=" + (io.github.laiwf94.keel.kv.Command.MAX_TTL_MS + 1),
+          "ttl_ms=99999999999999999999",
+          "ttl=10",
+          "ttl_ms=10&x=1"
+        }) {
+      HttpResponse<String> r = put("bad-ttl?" + q, "v");
+      assertEquals(400, r.statusCode(), q + ": " + r.body());
+    }
+    assertEquals(404, get(leader, "bad-ttl").statusCode());
   }
 
   @Test

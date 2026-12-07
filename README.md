@@ -91,6 +91,17 @@ $ curl -s 'localhost:8081/v1/kv?prefix=app/&limit=2&page_token=YXBwL3BvcnQ'
 {"kvs":[{"key":"app/tier","value":"d2Vi","version":4}],"more":false}
 ```
 
+`PUT /v1/kv/{key}?ttl_ms=2000` writes a key that expires two seconds later; writing the key again without `ttl_ms` keeps it for good. Expiry follows the leader's clock as recorded in the log, so every node drops the key at the same point in the log, and the leader removes expired keys from memory in batches of 1,000 a few times a second.
+
+```sh
+$ curl -s -X PUT --data busy 'localhost:8081/v1/kv/locks/report?ttl_ms=2000'
+{"version":2}
+$ curl -s localhost:8081/v1/kv/locks/report
+busy
+$ sleep 2.5; curl -si localhost:8081/v1/kv/locks/report | head -1
+HTTP/1.1 404 Not Found
+```
+
 Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.

@@ -21,6 +21,8 @@ public final class StreamReader {
 
   private final InputStream in;
   private final byte[] scratch = new byte[8];
+  // A byte read ahead by atEnd(), or -1 if none is pending.
+  private int peeked = -1;
 
   /** Reads from {@code in}, which should be buffered; this class reads a few bytes at a time. */
   public StreamReader(InputStream in) {
@@ -28,6 +30,11 @@ public final class StreamReader {
   }
 
   private void readFully(byte[] b, int off, int len) throws IOException {
+    if (len > 0 && peeked >= 0) {
+      b[off++] = (byte) peeked;
+      len--;
+      peeked = -1;
+    }
     while (len > 0) {
       int n = in.read(b, off, len);
       if (n < 0) {
@@ -39,6 +46,11 @@ public final class StreamReader {
   }
 
   public int readByte() throws IOException {
+    if (peeked >= 0) {
+      int b = peeked;
+      peeked = -1;
+      return b;
+    }
     int b = in.read();
     if (b < 0) {
       throw new CodecException("truncated input: 1 more byte expected");
@@ -111,9 +123,21 @@ public final class StreamReader {
     }
   }
 
+  /**
+   * Whether the stream has no bytes left. Reading ahead to find out keeps the byte for the next
+   * read, so a format can end with an optional section that older writers left out.
+   */
+  public boolean atEnd() throws IOException {
+    if (peeked >= 0) {
+      return false;
+    }
+    peeked = in.read();
+    return peeked < 0;
+  }
+
   /** Fails if the stream has any bytes left, so trailing garbage is never silently accepted. */
   public void expectEnd() throws IOException {
-    if (in.read() >= 0) {
+    if (!atEnd()) {
       throw new CodecException("unexpected trailing bytes");
     }
   }

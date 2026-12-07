@@ -437,4 +437,267 @@ class KvMachineTest {
         keys(copy.scan(KvMachine.Range.all(), NONE, 10, 1 << 20, false)));
     assertArrayEquals(bytes(m), bytes(copy));
   }
+
+  static Command ttlPut(long ts, String key, String value, long ttlMs) {
+    return Command.putWithTtl(ts, 0, 0, key, b(value), Command.ANY_VERSION, ttlMs);
+  }
+
+  static java.util.List<String> allKeys(KvMachine m) {
+    return keys(m.scan(KvMachine.Range.all(), NONE, 1000, 1 << 20, true));
+  }
+
+  @Test
+  void aKeyExpiresWhenTheReplicatedClockReachesItsDeadline() {
+    KvMachine m = new KvMachine(60_000, 10);
+    assertEquals(new Result(Result.Status.OK, 1), apply(m, 1, ttlPut(100, "t", "v", 1_000)));
+    apply(m, 2, Command.put(100, 0, 0, "plain", b("p"), -1));
+    assertEquals(1_100, m.get("t").orElseThrow().expiresAt());
+    assertEquals(0, m.get("plain").orElseThrow().expiresAt());
+    // One millisecond before the deadline the key is there for reads and conditional writes.
+    apply(m, 3, Command.put(1_099, 0, 0, "other", b("o"), -1));
+    assertEquals("v", value(m, "t"));
+    assertEquals(java.util.List.of("other", "plain", "t"), allKeys(m));
+    // At the deadline it is gone for gets, scans and version checks, on the entry that moved the
+    // clock, though it is still held in memory until an EXPIRE removes it.
+    assertEquals(
+        new Result(Result.Status.CONFLICT, 0),
+        apply(m, 4, Command.put(1_100, 0, 0, "t", b("x"), 1)));
+    assertEquals(null, value(m, "t"));
+    assertEquals(java.util.List.of("other", "plain"), allKeys(m));
+    assertEquals(3, m.size());
+    assertEquals(1, m.expiringCount());
+    // A create-only put succeeds on the expired key and replaces it with a key without a TTL.
+    assertEquals(
+        new Result(Result.Status.OK, 5),
+        apply(m, 5, Command.put(1_100, 0, 0, "t", b("new"), Command.ABSENT)));
+    assertEquals("new", value(m, "t"));
+    assertEquals(0, m.expiringCount());
+    assertTrue(m.nextDeadline().isEmpty());
+    // Time passing does not touch keys without a TTL.
+    apply(m, 6, Command.expire(1_000_000, 10));
+    assertEquals(java.util.List.of("other", "plain", "t"), allKeys(m));
+  }
+
+  @Test
+  void rewritingOrDeletingAKeyReplacesItsDeadline() {
+    KvMachine m = new KvMachine(60_000, 10);
+    apply(m, 1, ttlPut(0, "k", "a", 100));
+    // A later put with a TTL counts from the clock when it applies, not from the first write.
+    apply(m, 2, ttlPut(50, "k", "b", 100));
+    assertEquals(150, m.get("k").orElseThrow().expiresAt());
+    assertEquals(1, m.expiringCount());
+    apply(m, 3, Command.expire(120, 10));
+    assertEquals("b", value(m, "k"));
+    // A plain put clears the TTL.
+    apply(m, 4, Command.put(120, 0, 0, "k", b("c"), -1));
+    assertEquals(0, m.expiringCount());
+    assertEquals(new Result(Result.Status.OK, 0), apply(m, 5, Command.expire(10_000, 10)));
+    assertEquals("c", value(m, "k"));
+    // A delete drops the deadline with the key.
+    apply(m, 6, ttlPut(10_000, "k", "d", 100));
+    apply(m, 7, Command.delete(10_000, 0, 0, "k", 6));
+    assertEquals(0, m.expiringCount());
+    assertEquals(0, m.size());
+    // Deleting a key that has expired but is still in memory removes it and reports no version.
+    apply(m, 8, ttlPut(10_000, "e", "x", 10));
+    apply(m, 9, Command.put(10_010, 0, 0, "tick", b(""), -1));
+    assertEquals(
+        new Result(Result.Status.OK, 0), apply(m, 10, Command.delete(10_010, 0, 0, "e", -1)));
+    assertEquals(0, m.expiringCount());
+    assertEquals(1, m.size());
+  }
+
+  @Test
+  void theClockDoesNotRunBackwardsForDeadlines() {
+    KvMachine m = new KvMachine(60_000, 10);
+    apply(m, 1, Command.put(5_000, 0, 0, "a", b("a"), -1));
+    // A new leader whose clock is behind stamps 1,000; the deadline counts from 5,000.
+    apply(m, 2, ttlPut(1_000, "k", "v", 500));
+    assertEquals(5_500, m.get("k").orElseThrow().expiresAt());
+    assertEquals(5_000, m.clock());
+    apply(m, 3, Command.expire(5_400, 10));
+    assertEquals("v", value(m, "k"));
+    apply(m, 4, Command.expire(5_500, 10));
+    assertEquals(null, value(m, "k"));
+    assertEquals(java.util.List.of("a"), allKeys(m));
+    assertEquals(1, m.size());
+  }
+
+  @Test
+  void aRetriedTtlPutKeepsTheFirstDeadline() {
+    KvMachine m = new KvMachine(60_000, 10);
+    long client = apply(m, 1, Command.register(0)).version();
+    Command put = Command.putWithTtl(100, client, 1, "k", b("v"), -1, 1_000);
+    assertEquals(new Result(Result.Status.OK, 2), apply(m, 2, put));
+    // The retry arrives later in the log; the stored result comes back and nothing is re-stamped.
+    apply(m, 3, Command.put(900, 0, 0, "x", b(""), -1));
+    assertEquals(new Result(Result.Status.OK, 2), apply(m, 4, put));
+    assertEquals(1_100, m.get("k").orElseThrow().expiresAt());
+    assertEquals(1, m.expiringCount());
+  }
+
+  @Test
+  void expireRemovesAtMostItsBatchEarliestDeadlineFirst() {
+    KvMachine m = new KvMachine(60_000, 10);
+    // 25 keys whose deadlines run backwards from the key order, 10 ms apart: k00 at 1,240 ... k24
+    // at 1,000. Ties on the deadline go by key, so give two keys the same one.
+    for (int i = 0; i < 25; i++) {
+      apply(m, i + 1, ttlPut(0, String.format("k%02d", i), "v", 1_000 + 10L * (24 - i)));
+    }
+    apply(m, 26, ttlPut(0, "k25", "v", 1_000));
+    apply(m, 27, Command.put(0, 0, 0, "plain", b("p"), -1));
+    assertEquals(1_000, m.nextDeadline().getAsLong());
+    // Nothing is due yet.
+    assertEquals(new Result(Result.Status.OK, 0), apply(m, 28, Command.expire(999, 100)));
+    assertEquals(27, m.size());
+    // At 1,200 the 22 keys k04..k25 are due, k00..k03 are not. Batches of 10 take k24 and k25
+    // (both due at 1,000) first, then the next deadlines in order.
+    assertEquals(new Result(Result.Status.OK, 10), apply(m, 29, Command.expire(1_200, 10)));
+    assertEquals(17, m.size());
+    assertTrue(m.get("k24").isEmpty() && m.get("k25").isEmpty());
+    assertEquals(1_090, m.nextDeadline().getAsLong());
+    // Keys that are due but not yet removed are invisible all the same.
+    assertEquals(java.util.List.of("k00", "k01", "k02", "k03", "plain"), allKeys(m));
+    assertEquals(new Result(Result.Status.OK, 10), apply(m, 30, Command.expire(1_200, 10)));
+    assertEquals(new Result(Result.Status.OK, 2), apply(m, 31, Command.expire(1_200, 10)));
+    assertEquals(new Result(Result.Status.OK, 0), apply(m, 32, Command.expire(1_200, 10)));
+    assertEquals(5, m.size());
+    assertEquals(1_210, m.nextDeadline().getAsLong());
+    assertEquals(4, m.expiringCount());
+    assertEquals(new Result(Result.Status.OK, 4), apply(m, 33, Command.expire(5_000, 10)));
+    assertEquals(java.util.List.of("plain"), allKeys(m));
+    assertTrue(m.nextDeadline().isEmpty());
+  }
+
+  @Test
+  void replicasThatApplyTheSameLogExpireTheSameKeys() {
+    java.util.Random rnd = new java.util.Random(42);
+    java.util.List<byte[]> log = new java.util.ArrayList<>();
+    long ts = 0;
+    for (int i = 0; i < 5_000; i++) {
+      ts += rnd.nextInt(20);
+      String key = "k" + rnd.nextInt(300);
+      Command c =
+          switch (rnd.nextInt(5)) {
+            case 0 -> Command.put(ts, 0, 0, key, b("p" + i), -1);
+            case 1 -> Command.delete(ts, 0, 0, key, -1);
+            case 2 -> Command.expire(ts, 1 + rnd.nextInt(20));
+            default -> ttlPut(ts, key, "t" + i, 1 + rnd.nextInt(2_000));
+          };
+      log.add(c.encode());
+    }
+    KvMachine a = new KvMachine(60_000, 10);
+    KvMachine b = new KvMachine(60_000, 10);
+    for (int i = 0; i < log.size(); i++) {
+      byte[] ra = a.apply(i + 1, log.get(i));
+      // The second replica restarts from a snapshot of the first every 700 entries.
+      if (i % 700 == 699) {
+        b = new KvMachine(60_000, 10);
+        restore(b, bytes(a));
+      } else {
+        assertArrayEquals(ra, b.apply(i + 1, log.get(i)));
+      }
+      assertEquals(allKeys(a), allKeys(b));
+      assertEquals(a.nextDeadline(), b.nextDeadline());
+    }
+    assertArrayEquals(bytes(a), bytes(b));
+    assertTrue(a.expiringCount() > 0);
+  }
+
+  @Test
+  void deadlinesSurviveASnapshotAndOldSnapshotsStillRestore() {
+    KvMachine m = new KvMachine(60_000, 10);
+    apply(m, 1, ttlPut(100, "b", "1", 1_000));
+    apply(m, 2, Command.put(100, 0, 0, "a", b("2"), -1));
+    apply(m, 3, ttlPut(100, "c", "3", 500));
+    KvMachine copy = new KvMachine(60_000, 10);
+    restore(copy, bytes(m));
+    assertArrayEquals(bytes(m), bytes(copy));
+    assertEquals(600, copy.nextDeadline().getAsLong());
+    assertEquals(1_100, copy.get("b").orElseThrow().expiresAt());
+    apply(copy, 4, Command.expire(600, 10));
+    assertEquals(java.util.List.of("a", "b"), allKeys(copy));
+
+    // A snapshot written before TTLs ends after the sessions and restores with no deadlines.
+    byte[] old =
+        new ByteWriter()
+            .writeLong(100)
+            .writeInt(1)
+            .writeString("a")
+            .writeBytes(b("2"))
+            .writeLong(2)
+            .writeInt(0)
+            .toByteArray();
+    restore(copy, old);
+    assertEquals(java.util.List.of("a"), allKeys(copy));
+    assertEquals(0, copy.expiringCount());
+    assertEquals(100, copy.clock());
+
+    // A deadline for a key the snapshot does not hold, or a second one for the same key, is
+    // refused and leaves the machine as it was.
+    byte[] before = bytes(copy);
+    ByteWriter missing =
+        new ByteWriter().writeLong(100).writeInt(1).writeString("a").writeBytes(b("2"));
+    missing.writeLong(2).writeInt(0).writeInt(1).writeString("zz").writeLong(5);
+    assertThrows(CodecException.class, () -> restore(copy, missing.toByteArray()));
+    ByteWriter repeated =
+        new ByteWriter().writeLong(100).writeInt(2).writeString("a").writeBytes(b("2"));
+    repeated.writeLong(2).writeString("b").writeBytes(b("3")).writeLong(3).writeInt(0);
+    repeated.writeInt(2).writeString("a").writeLong(5).writeString("a").writeLong(6);
+    assertThrows(CodecException.class, () -> restore(copy, repeated.toByteArray()));
+    assertArrayEquals(before, bytes(copy));
+  }
+
+  @Test
+  void ttlAndExpireCommandsRoundTripAndPlainPutsKeepTheirEncoding() {
+    Command t = Command.putWithTtl(7, 3, 4, "k", b("v"), 9, 1_500);
+    Command d = Command.decode(t.encode());
+    assertEquals(Command.Op.PUT_TTL, d.op());
+    assertEquals(1_500, d.ttlMs());
+    assertEquals(0, d.maxExpired());
+    assertEquals(9, d.expectedVersion());
+    assertArrayEquals(b("v"), d.value());
+    assertArrayEquals(t.encode(), d.encode());
+    Command e = Command.decode(Command.expire(11, 250).encode());
+    assertEquals(Command.Op.EXPIRE, e.op());
+    assertEquals(11, e.timestamp());
+    assertEquals(250, e.maxExpired());
+    assertEquals(0, e.ttlMs());
+    // A plain put is encoded exactly as before TTLs: op 2, then the fields, then the value.
+    byte[] plain =
+        new ByteWriter()
+            .writeByte(2)
+            .writeLong(7)
+            .writeLong(3)
+            .writeLong(4)
+            .writeString("k")
+            .writeLong(9)
+            .writeBytes(b("v"))
+            .toByteArray();
+    assertArrayEquals(plain, Command.put(7, 3, 4, "k", b("v"), 9).encode());
+    assertEquals(0, Command.decode(plain).ttlMs());
+    // Out-of-range TTLs and batch sizes are refused when built and when decoded.
+    assertThrows(IllegalArgumentException.class, () -> ttlPut(0, "k", "v", 0));
+    assertThrows(IllegalArgumentException.class, () -> ttlPut(0, "k", "v", Command.MAX_TTL_MS + 1));
+    assertThrows(IllegalArgumentException.class, () -> Command.expire(0, 0));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Command.expire(0, Command.MAX_EXPIRED_PER_COMMAND + 1));
+    byte[] badTtl =
+        new ByteWriter()
+            .writeByte(4)
+            .writeLong(0)
+            .writeLong(0)
+            .writeLong(0)
+            .writeString("k")
+            .writeLong(-1)
+            .writeLong(-5)
+            .writeBytes(b("v"))
+            .toByteArray();
+    assertThrows(CodecException.class, () -> Command.decode(badTtl));
+    byte[] badExpire = new ByteWriter().writeByte(5).writeLong(0).writeInt(-1).toByteArray();
+    assertThrows(CodecException.class, () -> Command.decode(badExpire));
+    KvMachine m = new KvMachine(60_000, 10);
+    assertEquals(new Result(Result.Status.INVALID, 0), Result.decode(m.apply(1, badExpire)));
+  }
 }
