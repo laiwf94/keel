@@ -3,7 +3,10 @@ package io.github.laiwf94.keel.obs;
 import java.util.List;
 import java.util.Map;
 
-/** Just enough JSON writing for logs and status pages. Keel never parses JSON. */
+/**
+ * Just enough JSON writing for logs and status pages. Request bodies are read by {@link
+ * io.github.laiwf94.keel.codec.JsonReader}.
+ */
 public final class Json {
   private Json() {}
 

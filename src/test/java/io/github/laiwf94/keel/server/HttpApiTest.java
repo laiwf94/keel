@@ -547,4 +547,207 @@ class HttpApiTest {
     assertEquals(200, everything.statusCode());
     assertTrue(everything.body().startsWith("{\"kvs\":["), everything.body());
   }
+
+  HttpResponse<String> txn(String node, String body, String... headers) throws Exception {
+    HttpRequest.Builder b = req(node, "/v1/txn").POST(HttpRequest.BodyPublishers.ofString(body));
+    for (int i = 0; i < headers.length; i += 2) {
+      b.header(headers[i], headers[i + 1]);
+    }
+    return send(b.build());
+  }
+
+  static String b64(String s) {
+    return java.util.Base64.getEncoder().encodeToString(s.getBytes(StandardCharsets.UTF_8));
+  }
+
+  @Test
+  void transactionsApplyAllOrNothing() throws Exception {
+    long va = number(put("txn%2Fa", "1").body(), "version");
+    put("txn%2Fb", "old");
+
+    // Every clause holds: both puts and the delete apply at one index.
+    HttpResponse<String> ok =
+        txn(
+            leader,
+            "{\"compares\":[{\"key\":\"txn/a\",\"version\":"
+                + va
+                + "},{\"key\":\"txn/b\",\"relation\":\"equal\",\"value\":\""
+                + b64("old")
+                + "\"},{\"key\":\"txn/none\",\"relation\":\"less\",\"version\":1}],"
+                + "\"puts\":[{\"key\":\"txn/a\",\"value\":\""
+                + b64("2")
+                + "\"},{\"key\":\"txn/c\",\"value\":\""
+                + b64("new")
+                + "\",\"ttl_ms\":600000}],"
+                + "\"deletes\":[{\"key\":\"txn/b\"}]}");
+    assertEquals(200, ok.statusCode(), ok.body());
+    long index = number(ok.body(), "version");
+    assertTrue(index > va);
+    HttpResponse<String> a = get(leader, "txn%2Fa");
+    assertEquals("2", a.body());
+    assertEquals(Long.toString(index), a.headers().firstValue("Keel-Version").orElseThrow());
+    HttpResponse<String> c = get(leader, "txn%2Fc");
+    assertEquals("new", c.body());
+    assertEquals(Long.toString(index), c.headers().firstValue("Keel-Version").orElseThrow());
+    assertEquals(404, get(leader, "txn%2Fb").statusCode());
+    assertEquals(1, held(leader, "txn/c")[2]);
+
+    // The second clause fails: nothing changes, and the answer names it.
+    long before = cluster.servers.get(leader).loop().status().lastIndex();
+    HttpResponse<String> failed =
+        txn(
+            leader,
+            "{\"compares\":[{\"key\":\"txn/a\",\"relation\":\"greater\",\"version\":0},"
+                + "{\"key\":\"txn/a\",\"relation\":\"not_equal\",\"value\":\""
+                + b64("2")
+                + "\"}],\"puts\":[{\"key\":\"txn/a\",\"value\":\""
+                + b64("3")
+                + "\"}],\"deletes\":[{\"key\":\"txn/c\"}]}");
+    assertEquals(412, failed.statusCode(), failed.body());
+    assertEquals(
+        "{\"error\":\"compare failed\",\"failed_compare\":1,\"key\":\"txn/a\"}",
+        failed.body().strip());
+    assertEquals("2", get(leader, "txn%2Fa").body());
+    assertEquals("new", get(leader, "txn%2Fc").body());
+    assertTrue(cluster.servers.get(leader).loop().status().lastIndex() > before);
+
+    // An empty transaction is a no-op that still goes through the log.
+    HttpResponse<String> empty = txn(leader, "{}");
+    assertEquals(200, empty.statusCode(), empty.body());
+    assertTrue(number(empty.body(), "version") > index);
+
+    // Keys from JSON escapes match keys from percent-encoded paths.
+    HttpResponse<String> esc =
+        txn(leader, "{\"puts\":[{\"key\":\"txn/caf\\u00e9 \\ud83d\\ude00\",\"value\":\"\"}]}");
+    assertEquals(200, esc.statusCode(), esc.body());
+    assertEquals(200, get(leader, "txn%2Fcaf%C3%A9%20%F0%9F%98%80").statusCode());
+  }
+
+  @Test
+  void transactionsRetryUnderASessionAndFollowersRedirect() throws Exception {
+    HttpResponse<String> s =
+        send(req(leader, "/v1/sessions").POST(HttpRequest.BodyPublishers.noBody()).build());
+    String client = Long.toString(number(s.body(), "client_id"));
+    String create =
+        "{\"compares\":[{\"key\":\"txn/once\",\"version\":0}],"
+            + "\"puts\":[{\"key\":\"txn/once\",\"value\":\""
+            + b64("first")
+            + "\"}]}";
+    HttpResponse<String> first = txn(leader, create, "Keel-Client", client, "Keel-Seq", "1");
+    assertEquals(200, first.statusCode(), first.body());
+    // The retry returns the first result instead of failing its clause now that the key exists.
+    HttpResponse<String> retry = txn(leader, create, "Keel-Client", client, "Keel-Seq", "1");
+    assertEquals(first.body(), retry.body());
+    // A new request fails the clause, and its retry reports the same failure.
+    HttpResponse<String> again = txn(leader, create, "Keel-Client", client, "Keel-Seq", "2");
+    assertEquals(412, again.statusCode());
+    put("txn%2Fonce", "gone");
+    send(req(leader, "/v1/kv/txn%2Fonce").DELETE().build());
+    assertEquals(again.body(), txn(leader, create, "Keel-Client", client, "Keel-Seq", "2").body());
+    // A retry with a body that has fewer clauses still gets the number, without a key.
+    HttpResponse<String> shorter = txn(leader, "{}", "Keel-Client", client, "Keel-Seq", "2");
+    assertEquals(412, shorter.statusCode());
+    assertEquals("{\"error\":\"compare failed\",\"failed_compare\":0}", shorter.body().strip());
+    assertEquals(409, txn(leader, "{}", "Keel-Client", client, "Keel-Seq", "1").statusCode());
+    assertEquals(410, txn(leader, "{}", "Keel-Client", "999999", "Keel-Seq", "1").statusCode());
+
+    HttpResponse<String> redirected = txn(follower, "{}");
+    assertEquals(307, redirected.statusCode());
+    assertEquals(
+        cluster.url(leader) + "/v1/txn", redirected.headers().firstValue("Location").orElseThrow());
+  }
+
+  @Test
+  void malformedTransactionsAreRefusedBeforeAnythingIsProposed() throws Exception {
+    long before = cluster.servers.get(leader).loop().status().lastIndex();
+    String v = "\"" + b64("v") + "\"";
+    String k1025 = "k".repeat(1025);
+    StringBuilder many = new StringBuilder("{\"deletes\":[");
+    for (int i = 0; i <= 128; i++) {
+      many.append(i == 0 ? "" : ",").append("{\"key\":\"k").append(i).append("\"}");
+    }
+    many.append("]}");
+    StringBuilder big = new StringBuilder("{\"puts\":[");
+    for (int i = 0; i < 3; i++) {
+      big.append(i == 0 ? "" : ",")
+          .append("{\"key\":\"big")
+          .append(i)
+          .append("\",\"value\":\"")
+          .append(java.util.Base64.getEncoder().encodeToString(new byte[(1 << 20) - 10]))
+          .append("\"}");
+    }
+    big.append("]}");
+    String[] bad = {
+      "",
+      "[]",
+      "{\"compares\":{}}",
+      "{\"compares\":null}",
+      "{\"extra\":[]}",
+      "{\"puts\":[1]}",
+      "{\"puts\":[{\"value\":" + v + "}]}",
+      "{\"puts\":[{\"key\":\"a\"}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":\"***\"}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":1}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":" + v + ",\"ttl_ms\":0}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":" + v + ",\"ttl_ms\":\"5\"}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":" + v + ",\"ttl_ms\":316224000001}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":" + v + ",\"version\":1}]}",
+      "{\"puts\":[{\"key\":\"\",\"value\":" + v + "}]}",
+      "{\"puts\":[{\"key\":\"" + k1025 + "\",\"value\":" + v + "}]}",
+      "{\"puts\":[{\"key\":\"a\\nb\",\"value\":" + v + "}]}",
+      "{\"puts\":[{\"key\":\"\\ud800\",\"value\":" + v + "}]}",
+      "{\"puts\":[{\"key\":7,\"value\":" + v + "}]}",
+      "{\"puts\":[{\"key\":\"a\",\"value\":" + v + "}],\"deletes\":[{\"key\":\"a\"}]}",
+      "{\"deletes\":[{\"key\":\"a\",\"value\":" + v + "}]}",
+      "{\"deletes\":[\"a\"]}",
+      "{\"compares\":[{\"key\":\"a\"}]}",
+      "{\"compares\":[{\"key\":\"a\",\"version\":1,\"value\":" + v + "}]}",
+      "{\"compares\":[{\"key\":\"a\",\"version\":-1}]}",
+      "{\"compares\":[{\"key\":\"a\",\"version\":1.0}]}",
+      "{\"compares\":[{\"key\":\"a\",\"version\":true}]}",
+      "{\"compares\":[{\"key\":\"a\",\"relation\":\"lt\",\"version\":1}]}",
+      "{\"compares\":[{\"key\":\"a\",\"relation\":null,\"version\":1}]}",
+      "{\"compares\":[{\"version\":1}]}",
+      "{\"compares\":[{\"key\":\"a\",\"key\":\"b\",\"version\":1}]}",
+      "{\"compares\":[[{\"key\":\"a\",\"version\":1}]]}",
+      many.toString(),
+      big.toString(),
+    };
+    for (String body : bad) {
+      HttpResponse<String> r = txn(leader, body);
+      assertEquals(
+          400, r.statusCode(), body.substring(0, Math.min(body.length(), 200)) + ": " + r.body());
+      assertTrue(r.body().startsWith("{\"error\":"), r.body());
+    }
+    // Invalid UTF-8 in the body.
+    HttpResponse<String> utf8 =
+        send(
+            req(leader, "/v1/txn")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[] {'{', (byte) 0xC3, '}'}))
+                .build());
+    assertEquals(400, utf8.statusCode());
+    assertEquals(400, send(req(leader, "/v1/txn?x=1").POST(body("{}")).build()).statusCode());
+    assertEquals(405, send(req(leader, "/v1/txn").GET().build()).statusCode());
+    assertEquals(
+        401,
+        send(HttpRequest.newBuilder(URI.create(cluster.url(leader) + "/v1/txn"))
+                .POST(body("{}"))
+                .build())
+            .statusCode());
+    // Too large by its declared length: refused without reading the body.
+    HttpResponse<String> huge =
+        send(
+            req(leader, "/v1/txn")
+                .POST(
+                    HttpRequest.BodyPublishers.ofByteArray(
+                        new byte[HttpApi.MAX_TXN_BODY_BYTES + 1]))
+                .build());
+    assertEquals(413, huge.statusCode());
+    assertTrue(huge.body().contains("transaction larger than"), huge.body());
+    assertEquals(before, cluster.servers.get(leader).loop().status().lastIndex());
+  }
+
+  static HttpRequest.BodyPublisher body(String s) {
+    return HttpRequest.BodyPublishers.ofString(s);
+  }
 }

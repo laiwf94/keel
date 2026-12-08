@@ -102,6 +102,23 @@ $ sleep 2.5; curl -si localhost:8081/v1/kv/locks/report | head -1
 HTTP/1.1 404 Not Found
 ```
 
+`POST /v1/txn` writes several keys at once if every condition holds, and nothing otherwise. A condition compares a key's `version` (0 for a missing key) or its base64 `value` with `relation` `equal` (the default), `not_equal`, `less` or `greater`; `puts` take a base64 `value` and an optional `ttl_ms`. The answer is the log index at which every write applied, which becomes the version of each key put, or 412 with the position and key of the first condition that failed. `Keel-Client` and `Keel-Seq` work as they do for a single write.
+
+Here n3 leads, and `curl -L` follows n1's redirect to it with the body:
+
+```sh
+$ curl -s -X PUT --data 8080 localhost:8083/v1/kv/app/port
+{"version":2}
+$ curl -s -X PUT --data blue localhost:8083/v1/kv/app/color
+{"version":3}
+$ curl -sL localhost:8081/v1/txn -d '{"compares":[{"key":"app/port","version":2}], "puts":[{"key":"app/port","value":"ODA4MQ=="},{"key":"app/build","value":"MTI=","ttl_ms":60000}], "deletes":[{"key":"app/color"}]}'
+{"version":4}
+$ curl -sL localhost:8081/v1/txn -d '{"compares":[{"key":"app/port","version":2}], "puts":[{"key":"app/port","value":"OTA5MA=="}]}'
+{"error":"compare failed","failed_compare":0,"key":"app/port"}
+$ curl -s 'localhost:8083/v1/kv?prefix=app/'
+{"kvs":[{"key":"app/build","value":"MTI=","version":4},{"key":"app/port","value":"ODA4MQ==","version":4}],"more":false}
+```
+
 Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.

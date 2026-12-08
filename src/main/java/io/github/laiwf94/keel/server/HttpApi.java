@@ -4,6 +4,8 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsServer;
+import io.github.laiwf94.keel.codec.CodecException;
+import io.github.laiwf94.keel.codec.JsonReader;
 import io.github.laiwf94.keel.kv.Command;
 import io.github.laiwf94.keel.kv.KvMachine;
 import io.github.laiwf94.keel.kv.Result;
@@ -53,6 +55,7 @@ import java.util.regex.Pattern;
  * GET    /v1/kv?prefix=|start=&amp;end=[&amp;limit=&amp;page_token=&amp;keys_only=true&amp;consistency=]
  * PUT    /v1/kv/{key}        body = value; If-Match: "version" | If-None-Match: *
  * DELETE /v1/kv/{key}        If-Match: "version"
+ * POST   /v1/txn             JSON body of compares, puts and deletes, applied all or none
  * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq headers
  * GET    /v1/status
  * GET    /v1/members         POST /v1/members?id=&amp;peer=&amp;client=   DELETE /v1/members/{id}
@@ -103,6 +106,28 @@ public final class HttpApi implements AutoCloseable {
 
   private static final Set<String> SCAN_PARAMS =
       Set.of("prefix", "start", "end", "limit", "page_token", "keys_only", "consistency");
+
+  /**
+   * The largest body POST /v1/txn accepts. A transaction carries at most 2 MiB of values, about 2.7
+   * MiB in base64, and at most 384 keys of 1 KiB, which take 6 bytes a byte when written as {@code
+   * \\u} escapes: about 4.3 MiB with the field names, rounded up for whitespace.
+   */
+  static final int MAX_TXN_BODY_BYTES = 5 << 20;
+
+  /** A transaction body nests an object, its arrays and their objects: three levels. */
+  private static final int TXN_JSON_DEPTH = 3;
+
+  /**
+   * Values in a transaction body: one object, three arrays, five values for each of 128 compares
+   * and at most four for each of 128 writes is 1,156. This bound caps the objects a body can make
+   * the reader build, whatever its size.
+   */
+  private static final int TXN_JSON_VALUES = 2048;
+
+  private static final Set<String> TXN_FIELDS = Set.of("compares", "puts", "deletes");
+  private static final Set<String> COMPARE_FIELDS = Set.of("key", "relation", "version", "value");
+  private static final Set<String> PUT_FIELDS = Set.of("key", "value", "ttl_ms");
+  private static final Set<String> DELETE_FIELDS = Set.of("key");
 
   private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
   private static final Pattern VERSION = Pattern.compile("\"?(\\d{1,18})\"?");
@@ -340,6 +365,11 @@ public final class HttpApi implements AutoCloseable {
         case "DELETE" -> delete(ex, key);
         default -> notAllowed("GET, HEAD, PUT, DELETE");
       };
+    }
+    if (path.equals("/v1/txn")) {
+      authorize(ex, clientTokenHash);
+      requireMethod(method, "POST");
+      return txn(ex);
     }
     if (path.equals("/v1/sessions")) {
       authorize(ex, clientTokenHash);
@@ -638,7 +668,7 @@ public final class HttpApi implements AutoCloseable {
 
   private Response put(HttpExchange ex, String key) throws BadRequest {
     long ttlMs = ttl(query(ex));
-    byte[] value = readBody(ex, Command.MAX_VALUE_BYTES);
+    byte[] value = readBody(ex, Command.MAX_VALUE_BYTES, "value");
     Session s = session(ex);
     long expected = expectedVersion(ex, true);
     Command c =
@@ -675,6 +705,184 @@ public final class HttpApi implements AutoCloseable {
     long expected = expectedVersion(ex, false);
     Command c = Command.delete(now(), s.client(), s.seq(), key, expected);
     return writeOutcome(ex, await(loop.propose(c.encode())), "deleted_version");
+  }
+
+  /**
+   * Applies a transaction: every write in {@code puts} and {@code deletes} if every clause in
+   * {@code compares} holds, all at one log index, and nothing otherwise.
+   *
+   * <pre>
+   * {"compares": [{"key": "a", "version": 12},
+   *               {"key": "b", "relation": "not_equal", "value": "base64"}],
+   *  "puts":     [{"key": "a", "value": "base64", "ttl_ms": 5000}],
+   *  "deletes":  [{"key": "b"}]}
+   * </pre>
+   *
+   * A clause compares the key's version when it has {@code version} and its value when it has
+   * {@code value}; {@code relation} is {@code equal} (the default), {@code not_equal}, {@code less}
+   * or {@code greater}. Every list is optional. The answer is 200 with the log index the writes
+   * applied at, which is the new version of every key put, or 412 naming the first clause that
+   * failed. Sessions work as for single writes.
+   */
+  private Response txn(HttpExchange ex) throws BadRequest {
+    Map<String, String> q = rawQuery(ex);
+    if (!q.isEmpty()) {
+      throw new BadRequest(400, "unknown parameter " + q.keySet().iterator().next());
+    }
+    byte[] body = readBody(ex, MAX_TXN_BODY_BYTES, "transaction");
+    Session s = session(ex);
+    Object json;
+    try {
+      json = JsonReader.parse(body, TXN_JSON_DEPTH, TXN_JSON_VALUES);
+    } catch (CodecException e) {
+      throw new BadRequest(400, e.getMessage());
+    }
+    Map<String, Object> top = object(json, "the body", TXN_FIELDS);
+    List<Command.Compare> compares = new ArrayList<>();
+    for (Object o : array(top.get("compares"), "compares")) {
+      compares.add(compareClause(o, "compares[" + compares.size() + "]"));
+    }
+    List<Command.Mutation> mutations = new ArrayList<>();
+    List<Object> puts = array(top.get("puts"), "puts");
+    for (int i = 0; i < puts.size(); i++) {
+      String at = "puts[" + i + "]";
+      Map<String, Object> p = object(puts.get(i), at, PUT_FIELDS);
+      String key = jsonKey(p, at);
+      byte[] value = base64(p.get("value"), at + ".value");
+      long ttl = 0;
+      if (p.containsKey("ttl_ms")) {
+        ttl = integer(p.get("ttl_ms"), at + ".ttl_ms", 1, Command.MAX_TTL_MS);
+      }
+      try {
+        mutations.add(new Command.Mutation(key, false, value, ttl));
+      } catch (IllegalArgumentException e) {
+        throw new BadRequest(400, at + ": " + e.getMessage());
+      }
+    }
+    List<Object> deletes = array(top.get("deletes"), "deletes");
+    for (int i = 0; i < deletes.size(); i++) {
+      String at = "deletes[" + i + "]";
+      mutations.add(
+          Command.Mutation.delete(jsonKey(object(deletes.get(i), at, DELETE_FIELDS), at)));
+    }
+    Command c;
+    try {
+      c = Command.txn(now(), s.client(), s.seq(), compares, mutations);
+    } catch (IllegalArgumentException e) {
+      throw new BadRequest(400, e.getMessage());
+    }
+    Outcome o = await(loop.propose(c.encode()));
+    if (!(o instanceof Outcome.Applied a)) {
+      return failedWrite(ex, o);
+    }
+    Result r = Result.decode(a.result());
+    return switch (r.status()) {
+      case OK -> Response.json(200, Map.of("version", r.version()));
+      case COMPARE_FAILED -> {
+        Map<String, Object> m = fields("error", "compare failed", "failed_compare", r.version());
+        // A retry under a session returns the first result; name the key only if this body has
+        // the clause the number points at.
+        if (r.version() < compares.size()) {
+          m.put("key", compares.get((int) r.version()).key());
+        }
+        yield Response.json(412, m);
+      }
+      default -> writeOutcome(ex, o, "version");
+    };
+  }
+
+  private static Command.Compare compareClause(Object o, String at) throws BadRequest {
+    Map<String, Object> m = object(o, at, COMPARE_FIELDS);
+    String key = jsonKey(m, at);
+    Command.Relation relation = Command.Relation.EQUAL;
+    if (m.containsKey("relation")) {
+      String name = string(m.get("relation"), at + ".relation");
+      relation =
+          switch (name) {
+            case "equal" -> Command.Relation.EQUAL;
+            case "not_equal" -> Command.Relation.NOT_EQUAL;
+            case "less" -> Command.Relation.LESS;
+            case "greater" -> Command.Relation.GREATER;
+            default ->
+                throw new BadRequest(
+                    400, at + ".relation must be equal, not_equal, less or greater");
+          };
+    }
+    boolean hasVersion = m.containsKey("version");
+    if (hasVersion == m.containsKey("value")) {
+      throw new BadRequest(400, at + " needs exactly one of version and value");
+    }
+    if (hasVersion) {
+      return Command.Compare.version(
+          key, relation, integer(m.get("version"), at + ".version", 0, Long.MAX_VALUE));
+    }
+    try {
+      return Command.Compare.value(key, relation, base64(m.get("value"), at + ".value"));
+    } catch (IllegalArgumentException e) {
+      throw new BadRequest(400, at + ": " + e.getMessage());
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> object(Object o, String at, Set<String> allowed)
+      throws BadRequest {
+    if (!(o instanceof Map<?, ?> m)) {
+      throw new BadRequest(400, at + " must be an object");
+    }
+    for (Object name : m.keySet()) {
+      if (!allowed.contains(name)) {
+        throw new BadRequest(400, at + " has unknown field " + name);
+      }
+    }
+    return (Map<String, Object>) m;
+  }
+
+  /** A list that may be left out; {@code null} is not accepted in its place. */
+  @SuppressWarnings("unchecked")
+  private static List<Object> array(Object o, String at) throws BadRequest {
+    if (o == null) {
+      return List.of();
+    }
+    if (!(o instanceof List<?> l)) {
+      throw new BadRequest(400, at + " must be an array");
+    }
+    return (List<Object>) l;
+  }
+
+  private static String string(Object o, String at) throws BadRequest {
+    if (!(o instanceof String s)) {
+      throw new BadRequest(400, at + " must be a string");
+    }
+    return s;
+  }
+
+  private static String jsonKey(Map<String, Object> m, String at) throws BadRequest {
+    if (!m.containsKey("key")) {
+      throw new BadRequest(400, at + " needs a key");
+    }
+    try {
+      return Command.validateKey(string(m.get("key"), at + ".key"));
+    } catch (IllegalArgumentException e) {
+      throw new BadRequest(400, at + ".key: " + e.getMessage());
+    }
+  }
+
+  private static long integer(Object o, String at, long min, long max) throws BadRequest {
+    if (!(o instanceof Long v) || v < min || v > max) {
+      throw new BadRequest(400, at + " must be an integer from " + min + " to " + max);
+    }
+    return v;
+  }
+
+  private static byte[] base64(Object o, String at) throws BadRequest {
+    if (o == null) {
+      throw new BadRequest(400, at + " is required");
+    }
+    try {
+      return Base64.getDecoder().decode(string(o, at));
+    } catch (IllegalArgumentException e) {
+      throw new BadRequest(400, at + " must be base64");
+    }
   }
 
   private Response register(HttpExchange ex) throws BadRequest {
@@ -740,7 +948,7 @@ public final class HttpApi implements AutoCloseable {
   }
 
   /** Reads the body, refusing it from the declared length alone if it is too large. */
-  private static byte[] readBody(HttpExchange ex, int max) throws BadRequest {
+  private static byte[] readBody(HttpExchange ex, int max, String what) throws BadRequest {
     String len = ex.getRequestHeaders().getFirst("Content-Length");
     if (len == null) {
       throw new BadRequest(411, "Content-Length is required");
@@ -759,7 +967,7 @@ public final class HttpApi implements AutoCloseable {
       // (up to a limit) only so that closing the connection does not reset it before the client
       // has read the 413.
       discard(ex, Math.min(n, 4L * max));
-      throw new BadRequest(413, "value larger than " + max + " bytes");
+      throw new BadRequest(413, what + " larger than " + max + " bytes");
     }
     try (InputStream in = ex.getRequestBody()) {
       byte[] body = in.readNBytes((int) n);
