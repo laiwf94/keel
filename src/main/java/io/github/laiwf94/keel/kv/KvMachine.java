@@ -43,6 +43,10 @@ import java.util.TreeSet;
  * <p>A transaction ({@code TXN}) checks all its clauses against the store before it, then applies
  * all its writes at its own index, or none of them, within one call to {@link #apply}. Nothing else
  * runs on the machine in between, so no reader sees part of it.
+ *
+ * <p>Every key an entry puts or removes is recorded, after the entry applies, in the {@link
+ * WatchHub} for watchers, under the entry's index. Expired keys are recorded as removed by the
+ * {@code EXPIRE} that removes them.
  */
 public final class KvMachine implements StateMachine {
   /**
@@ -188,13 +192,27 @@ public final class KvMachine implements StateMachine {
   // only moves forward, that is also the one that expires first.
   private final LinkedHashMap<Long, Session> sessions = new LinkedHashMap<>(16, 0.75f, true);
   private long clock;
+  private final WatchHub watches;
+  // The changes made by the entry being applied, handed to the watch history when it is done.
+  private final List<WatchHub.Change> changed = new ArrayList<>();
 
   public KvMachine(long sessionTimeoutMs, int maxSessions) {
+    this(sessionTimeoutMs, maxSessions, new WatchHub());
+  }
+
+  /** A machine that records its changes in {@code watches}. */
+  public KvMachine(long sessionTimeoutMs, int maxSessions, WatchHub watches) {
     if (sessionTimeoutMs < 1 || maxSessions < 1) {
       throw new IllegalArgumentException("session limits must be positive");
     }
     this.sessionTimeoutMs = sessionTimeoutMs;
     this.maxSessions = maxSessions;
+    this.watches = Objects.requireNonNull(watches, "watches");
+  }
+
+  /** The recent changes, for watchers. */
+  public WatchHub watches() {
+    return watches;
   }
 
   @Override
@@ -203,11 +221,25 @@ public final class KvMachine implements StateMachine {
     try {
       c = Command.decode(bytes);
     } catch (CodecException e) {
+      watches.append(index, List.of());
       return new Result(Result.Status.INVALID, 0).encode();
     }
     clock = Math.max(clock, c.timestamp());
     expireSessions();
-    return execute(index, c).encode();
+    Result r = execute(index, c);
+    watches.append(index, changed.isEmpty() ? List.of() : List.copyOf(changed));
+    changed.clear();
+    return r.encode();
+  }
+
+  @Override
+  public void restored(long index) {
+    watches.reset(index);
+  }
+
+  /** Notes for watchers that {@code key} was set to {@code value}, or removed when it is null. */
+  private void changed(String key, byte[] value) {
+    changed.add(new WatchHub.Change(key, value));
   }
 
   private Result execute(long index, Command c) {
@@ -259,9 +291,12 @@ public final class KvMachine implements StateMachine {
       deadlines.remove(new Deadline(stored.expiresAt(), c.key()));
     }
     if (c.op() == Command.Op.DELETE) {
-      data.remove(c.key());
+      if (data.remove(c.key()) != null) {
+        changed(c.key(), null);
+      }
       return new Result(Result.Status.OK, currentVersion);
     }
+    changed(c.key(), c.value());
     if (c.op() == Command.Op.PUT_TTL) {
       // clock + ttl cannot overflow: the clock is a leader's wall-clock time in milliseconds and
       // the TTL at most ten years.
@@ -291,8 +326,14 @@ public final class KvMachine implements StateMachine {
         deadlines.remove(new Deadline(stored.expiresAt(), m.key()));
       }
       if (m.delete()) {
-        data.remove(m.key());
-      } else if (m.ttlMs() > 0) {
+        if (stored != null) {
+          data.remove(m.key());
+          changed(m.key(), null);
+        }
+        continue;
+      }
+      changed(m.key(), m.value());
+      if (m.ttlMs() > 0) {
         long at = clock + m.ttlMs();
         data.put(m.key(), new Expiring(m.value(), index, at));
         deadlines.add(new Deadline(at, m.key()));
@@ -322,7 +363,9 @@ public final class KvMachine implements StateMachine {
   private int removeExpired(int max) {
     int removed = 0;
     while (removed < max && !deadlines.isEmpty() && deadlines.first().at() <= clock) {
-      data.remove(deadlines.pollFirst().key());
+      String key = deadlines.pollFirst().key();
+      data.remove(key);
+      changed(key, null);
       removed++;
     }
     return removed;
@@ -500,6 +543,7 @@ public final class KvMachine implements StateMachine {
       }
     }
     r.expectEnd();
+    watches.forget();
     clock = newClock;
     data.clear();
     data.putAll(newData);

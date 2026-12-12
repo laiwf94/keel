@@ -119,6 +119,30 @@ $ curl -s 'localhost:8083/v1/kv?prefix=app/'
 {"kvs":[{"key":"app/build","value":"MTI=","version":4},{"key":"app/port","value":"ODA4MQ==","version":4}],"more":false}
 ```
 
+`GET /v1/watch` streams changes as they commit: `?key=` for one key or `?prefix=` for the keys under a prefix (`prefix=` alone for every key). Each line is one log entry: its index as `version`, and the puts (with base64 values) and deletes it made under the prefix, so a transaction's changes arrive together. Any node serves watches, followers included. A line with no events comes every five seconds when there is nothing to send; it says how far the node has looked. Without `from` the stream starts after the node's current index, which the `Keel-Applied-Index` header gives. To resume after a disconnect, pass `from` one past the last version you read. Each node keeps the last 65,536 changes (at most 16 MiB). Asking for an older version gets 410 with `oldest_version`, and a stream that falls that far behind ends with a `compacted` line; read the keys again and watch from the read's `Keel-Applied-Index` plus one. Keys that expire show up as deletes when the leader's sweep removes them.
+
+Here n3 leads; the watch on n2, a follower, sees the put of `app/port`, the transaction and the delete, but not the write to `other`:
+
+```sh
+$ curl -sN 'localhost:8082/v1/watch?prefix=app/' &
+$ curl -s -X PUT --data 8080 localhost:8083/v1/kv/app/port
+{"version":2}
+{"version":2,"events":[{"type":"put","key":"app/port","value":"ODA4MA=="}]}
+$ curl -s -X PUT --data x localhost:8083/v1/kv/other
+{"version":3}
+$ curl -s localhost:8083/v1/txn -d '{"puts":[{"key":"app/port","value":"ODA4MQ=="},{"key":"app/tier","value":"d2Vi"}]}'
+{"version":4}
+{"version":4,"events":[{"type":"put","key":"app/port","value":"ODA4MQ=="},{"type":"put","key":"app/tier","value":"d2Vi"}]}
+$ curl -s -X DELETE localhost:8083/v1/kv/app/tier
+{"deleted_version":4}
+{"version":5,"events":[{"type":"delete","key":"app/tier"}]}
+{"version":5,"events":[]}
+$ curl -sN 'localhost:8081/v1/watch?prefix=app/&from=3'   # resuming after version 2, on n1
+{"version":4,"events":[{"type":"put","key":"app/port","value":"ODA4MQ=="},{"type":"put","key":"app/tier","value":"d2Vi"}]}
+{"version":5,"events":[{"type":"delete","key":"app/tier"}]}
+{"version":5,"events":[]}
+```
+
 Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.

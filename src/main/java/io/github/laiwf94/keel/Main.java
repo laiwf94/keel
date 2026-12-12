@@ -307,7 +307,8 @@ public final class Main {
         a.duration("request-timeout", "5s"),
         a.duration("session-timeout", "10m").toMillis(),
         a.integer("max-sessions", 100_000),
-        level);
+        level,
+        KeelServer.Watches.DEFAULTS);
   }
 
   /** {@code --tls-cert}, {@code --tls-key} and {@code --tls-ca}: all three, or none. */

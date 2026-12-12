@@ -23,4 +23,10 @@ public interface StateMachine {
    * its end. The caller closes the stream. On failure the state must be left as it was.
    */
   void restore(InputStream in) throws IOException;
+
+  /**
+   * Called after a successful {@link #restore} with the index of the last entry the snapshot
+   * covers, so the machine can tell what it applied last. The next entry applied follows it.
+   */
+  default void restored(long index) {}
 }

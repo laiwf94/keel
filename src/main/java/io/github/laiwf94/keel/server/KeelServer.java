@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel.server;
 
 import io.github.laiwf94.keel.kv.KvMachine;
+import io.github.laiwf94.keel.kv.WatchHub;
 import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.net.PeerTransport;
 import io.github.laiwf94.keel.net.Tls;
@@ -68,7 +69,23 @@ public final class KeelServer implements AutoCloseable {
       Duration requestTimeout,
       long sessionTimeoutMs,
       int maxSessions,
-      Log.Level logLevel) {}
+      Log.Level logLevel,
+      Watches watches) {}
+
+  /**
+   * Settings for watches.
+   *
+   * @param progress how long a watch stream goes without a line before it sends an empty one
+   * @param historyChanges changes the watch history holds at most
+   * @param historyBytes key and value bytes the watch history holds at most
+   */
+  public record Watches(Duration progress, int historyChanges, long historyBytes) {
+    public static final Watches DEFAULTS =
+        new Watches(
+            HttpApi.DEFAULT_WATCH_PROGRESS,
+            WatchHub.DEFAULT_MAX_CHANGES,
+            WatchHub.DEFAULT_MAX_BYTES);
+  }
 
   private final FileStorage storage;
   private final PeerTransport transport;
@@ -235,7 +252,11 @@ public final class KeelServer implements AutoCloseable {
           "keel_peer_cluster_mismatch_total",
           "Peer handshakes refused because the other node belongs to a different cluster.",
           t::clusterMismatchCount);
-      KvMachine kv = new KvMachine(c.sessionTimeoutMs(), c.maxSessions());
+      KvMachine kv =
+          new KvMachine(
+              c.sessionTimeoutMs(),
+              c.maxSessions(),
+              new WatchHub(c.watches().historyChanges(), c.watches().historyBytes()));
       loop =
           new NodeLoop(
               c.id(),
@@ -264,7 +285,8 @@ public final class KeelServer implements AutoCloseable {
                   c.adminToken(),
                   c.requestTimeout(),
                   handoffTimeout(c.raft(), c.loop()),
-                  Clock.systemUTC()));
+                  Clock.systemUTC(),
+                  c.watches().progress()));
       TtlSweeper sweeper =
           new TtlSweeper(loop, kv, Clock.systemUTC(), TTL_SWEEP_INTERVAL, log, metrics);
       if (storage.tornBytesDropped() > 0) {

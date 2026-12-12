@@ -235,6 +235,7 @@ public final class Replica {
       throw new UncheckedIOException("snapshot restore failed: " + e.getMessage(), e);
     }
     appliedIndex = s.meta().index();
+    machine.restored(appliedIndex);
     // Proposals the snapshot covers were either applied by others or overwritten; we cannot
     // tell which from here.
     while (!pending.isEmpty() && pending.firstKey() <= appliedIndex) {

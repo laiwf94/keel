@@ -56,6 +56,7 @@ import java.util.regex.Pattern;
  * PUT    /v1/kv/{key}        body = value; If-Match: "version" | If-None-Match: *
  * DELETE /v1/kv/{key}        If-Match: "version"
  * POST   /v1/txn             JSON body of compares, puts and deletes, applied all or none
+ * GET    /v1/watch?key=|prefix=[&amp;from=]   streams changes as JSON lines from version {@code from}
  * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq headers
  * GET    /v1/status
  * GET    /v1/members         POST /v1/members?id=&amp;peer=&amp;client=   DELETE /v1/members/{id}
@@ -77,7 +78,37 @@ public final class HttpApi implements AutoCloseable {
       Optional<String> adminToken,
       Duration requestTimeout,
       Duration transferTimeout,
-      Clock clock) {}
+      Clock clock,
+      Duration watchProgress) {
+    /** Options with watch progress lines every {@link #DEFAULT_WATCH_PROGRESS}. */
+    public Options(
+        Optional<String> clientToken,
+        Optional<String> adminToken,
+        Duration requestTimeout,
+        Duration transferTimeout,
+        Clock clock) {
+      this(clientToken, adminToken, requestTimeout, transferTimeout, clock, DEFAULT_WATCH_PROGRESS);
+    }
+  }
+
+  /**
+   * How long a watch stream goes without a line before it sends one with no events, which tells the
+   * client how far the node has looked and shows that the connection is alive.
+   */
+  public static final Duration DEFAULT_WATCH_PROGRESS = Duration.ofSeconds(5);
+
+  /** Watch streams one node serves at once. Each costs a virtual thread and a connection. */
+  static final int MAX_WATCHES = 4096;
+
+  /**
+   * Changes and key and value bytes a watch stream takes from the history before writing them out,
+   * which bounds its buffer: at most this plus one transaction.
+   */
+  static final int WATCH_BATCH_CHANGES = 1000;
+
+  static final long WATCH_BATCH_BYTES = 1L << 20;
+
+  private static final Set<String> WATCH_PARAMS = Set.of("key", "prefix", "from");
 
   /**
    * The JDK server leaves Nagle's algorithm on unless this property is set when its configuration
@@ -145,6 +176,9 @@ public final class HttpApi implements AutoCloseable {
   private final byte[] adminTokenHash;
   private final Metrics.Counter requests;
   private final Metrics.Counter errors;
+  private final Metrics.Counter watchesCompacted;
+  private final java.util.concurrent.atomic.AtomicInteger watching =
+      new java.util.concurrent.atomic.AtomicInteger();
 
   /**
    * Serves plain HTTP when {@code tls} is empty. With {@code tls}, the API is served over HTTPS
@@ -174,6 +208,19 @@ public final class HttpApi implements AutoCloseable {
     this.adminTokenHash = opts.adminToken().map(HttpApi::sha256).orElse(null);
     this.requests = metrics.counter("keel_http_requests_total", "HTTP requests handled.");
     this.errors = metrics.counter("keel_http_errors_total", "HTTP responses with status 5xx.");
+    this.watchesCompacted =
+        metrics.counter(
+            "keel_watch_compacted_total",
+            "Watches refused or ended because the history they needed was dropped.");
+    metrics.gauge("keel_watch_streams", "Watch streams open.", watching::get);
+    metrics.gauge(
+        "keel_watch_history_changes",
+        "Changes held in the watch history.",
+        () -> kv.watches().changes());
+    metrics.gauge(
+        "keel_watch_history_bytes",
+        "Key and value bytes held in the watch history.",
+        () -> kv.watches().bytes());
     this.server = newServer(bind, tls, 1024);
     this.scheme = tls.isPresent() ? "https" : "http";
     server.setExecutor(executor);
@@ -274,9 +321,17 @@ public final class HttpApi implements AutoCloseable {
     if (requestId == null || !REQUEST_ID.matcher(requestId).matches()) {
       requestId = UUID.randomUUID().toString();
     }
+    // Set here too because a watch stream sends its headers itself.
+    ex.getResponseHeaders().set("X-Request-Id", requestId);
     Response r;
     try {
       r = route(ex);
+      if (r == null) {
+        // A watch stream, already answered and ended.
+        log.debug("http", "request_id", requestId, "path", "/v1/watch", "status", 200);
+        ex.close();
+        return;
+      }
     } catch (BadRequest e) {
       r = e.response;
     } catch (RuntimeException e) {
@@ -370,6 +425,11 @@ public final class HttpApi implements AutoCloseable {
       authorize(ex, clientTokenHash);
       requireMethod(method, "POST");
       return txn(ex);
+    }
+    if (path.equals("/v1/watch")) {
+      authorize(ex, clientTokenHash);
+      requireMethod(method, "GET");
+      return watch(ex);
     }
     if (path.equals("/v1/sessions")) {
       authorize(ex, clientTokenHash);
@@ -664,6 +724,156 @@ public final class HttpApi implements AutoCloseable {
               .encodeToString(last.getBytes(StandardCharsets.UTF_8)));
     }
     return Response.json(200, body);
+  }
+
+  /**
+   * Streams the changes to one key or to the keys with a prefix, as one JSON line per log entry:
+   *
+   * <pre>
+   * {"version":42,"events":[{"type":"put","key":"a","value":"base64"},{"type":"delete","key":"b"}]}
+   * </pre>
+   *
+   * The stream starts at version {@code from}, or after the node's applied index without it, which
+   * the {@code Keel-Applied-Index} header gives. Every change at a version a line names, and every
+   * earlier one since the start, has been sent; a line with no events only says that. A client that
+   * is cut off resumes with {@code from} one past the last version it read. A transaction's changes
+   * come in one line, so a resumed stream never repeats or skips part of one. The changes come from
+   * this node's history, which holds the most recent changes up to a bound: asking for a version it
+   * no longer holds is answered with 410, and a stream that falls that far behind ends with a line
+   * {@code {"error":"compacted","oldest_version":N}}. The client then reads the keys again and
+   * watches from the index of that read plus one. Any node serves watches, followers included: the
+   * changes are those of committed entries, the same on every node, but a follower's stream is as
+   * late as the follower.
+   *
+   * <p>Returns null once a stream has been sent and ended.
+   */
+  private Response watch(HttpExchange ex) throws BadRequest {
+    Map<String, String> raw = rawQuery(ex);
+    for (String name : raw.keySet()) {
+      if (!WATCH_PARAMS.contains(name)) {
+        throw new BadRequest(400, "unknown parameter " + name);
+      }
+    }
+    if (raw.containsKey("key") == raw.containsKey("prefix")) {
+      throw new BadRequest(400, "watch needs exactly one of key and prefix");
+    }
+    java.util.function.Predicate<String> filter;
+    if (raw.containsKey("key")) {
+      String key = decodeKey(raw.get("key"));
+      filter = key::equals;
+    } else {
+      String prefix = decodeKeyText(raw.get("prefix"), "prefix");
+      filter = k -> k.startsWith(prefix);
+    }
+    io.github.laiwf94.keel.kv.WatchHub hub = kv.watches();
+    long from;
+    if (raw.containsKey("from")) {
+      try {
+        from = Long.parseLong(raw.get("from"));
+      } catch (NumberFormatException e) {
+        from = 0;
+      }
+      if (from < 1 || !raw.get("from").equals(Long.toString(from))) {
+        throw new BadRequest(400, "from must be a positive integer");
+      }
+    } else {
+      from = hub.applied() + 1;
+    }
+    long horizon = hub.horizon();
+    if (from < horizon) {
+      watchesCompacted.inc();
+      return Response.json(
+              410,
+              fields("error", "compacted", "oldest_version", horizon, "version", hub.applied()))
+          .with("Keel-Applied-Index", Long.toString(hub.applied()));
+    }
+    if (watching.incrementAndGet() > MAX_WATCHES) {
+      watching.decrementAndGet();
+      return Response.error(503, "too many watches on this node").with("Retry-After", "1");
+    }
+    try {
+      stream(ex, hub, from, filter);
+    } finally {
+      watching.decrementAndGet();
+    }
+    return null;
+  }
+
+  private void stream(
+      HttpExchange ex,
+      io.github.laiwf94.keel.kv.WatchHub hub,
+      long from,
+      java.util.function.Predicate<String> filter) {
+    Headers h = ex.getResponseHeaders();
+    h.set("Content-Type", "application/x-ndjson");
+    h.set("Cache-Control", "no-store");
+    h.set("X-Content-Type-Options", "nosniff");
+    h.set("Keel-Applied-Index", Long.toString(from - 1));
+    Base64.Encoder base64 = Base64.getEncoder();
+    Duration progress = opts.watchProgress();
+    try {
+      ex.sendResponseHeaders(200, 0);
+      OutputStream out = ex.getResponseBody();
+      long next = from;
+      long reported = from - 1;
+      long lastLine = System.nanoTime();
+      while (true) {
+        io.github.laiwf94.keel.kv.WatchHub.Poll p =
+            hub.poll(next, filter, WATCH_BATCH_CHANGES, WATCH_BATCH_BYTES, progress);
+        StringBuilder sb = new StringBuilder();
+        switch (p) {
+          case io.github.laiwf94.keel.kv.WatchHub.Closed c -> {
+            out.close();
+            return;
+          }
+          case io.github.laiwf94.keel.kv.WatchHub.Compacted c -> {
+            watchesCompacted.inc();
+            Json.value(sb, fields("error", "compacted", "oldest_version", c.horizon()));
+            sb.append('\n');
+            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            out.close();
+            return;
+          }
+          case io.github.laiwf94.keel.kv.WatchHub.Changes c -> {
+            for (io.github.laiwf94.keel.kv.WatchHub.Batch b : c.batches()) {
+              List<Map<String, Object>> events = new ArrayList<>(b.changes().size());
+              for (io.github.laiwf94.keel.kv.WatchHub.Change ch : b.changes()) {
+                events.add(
+                    ch.deleted()
+                        ? fields("type", "delete", "key", ch.key())
+                        : fields(
+                            "type",
+                            "put",
+                            "key",
+                            ch.key(),
+                            "value",
+                            base64.encodeToString(ch.value())));
+              }
+              Json.value(sb, fields("version", b.version(), "events", events));
+              sb.append('\n');
+            }
+            next = c.next();
+            if (!c.batches().isEmpty()) {
+              reported = c.batches().get(c.batches().size() - 1).version();
+            }
+            if (sb.isEmpty() && System.nanoTime() - lastLine >= progress.toNanos()) {
+              // Nothing to send for a while: say how far this node has looked. The write also
+              // notices a client that went away.
+              reported = next - 1;
+              Json.value(sb, fields("version", reported, "events", List.of()));
+              sb.append('\n');
+            }
+          }
+        }
+        if (!sb.isEmpty()) {
+          out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+          out.flush();
+          lastLine = System.nanoTime();
+        }
+      }
+    } catch (IOException e) {
+      // The client went away; it resumes from the last version it read.
+    }
   }
 
   private Response put(HttpExchange ex, String key) throws BadRequest {
@@ -1148,6 +1358,7 @@ public final class HttpApi implements AutoCloseable {
 
   @Override
   public void close() {
+    kv.watches().close();
     server.stop(0);
     executor.shutdownNow();
   }
