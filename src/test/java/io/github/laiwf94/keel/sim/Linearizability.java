@@ -73,6 +73,11 @@ import java.util.stream.Stream;
  * an open conditional write on a state with an unknown version may or may not have matched, the
  * model is nondeterministic, and the search runs over sets of states (the powerset construction
  * Porcupine also uses).
+ *
+ * <p>Range reads, transactions and keys with a time to live break the partition by key: the first
+ * two read or write several keys at one point, and an expiring key changes when the replicated
+ * clock moves, which a command on any key can do. A history with any of them is checked by {@link
+ * MapModel}, over the whole map at once.
  */
 final class Linearizability {
   private Linearizability() {}
@@ -278,7 +283,8 @@ final class Linearizability {
 
   /**
    * Returns a description of the first key, in key order, whose history is not linearizable. Keys
-   * of a long history are checked in parallel, since each is a partition of its own.
+   * of a long history are checked in parallel, since each is a partition of its own. A history with
+   * range reads, transactions or TTLs is checked as a whole by {@link MapModel}.
    */
   static Optional<String> check(List<History.Op> ops) {
     return check(ops, true);
@@ -289,6 +295,9 @@ final class Linearizability {
    * {@link Search.Walk}, which gives the same answer and the same report more slowly.
    */
   static Optional<String> check(List<History.Op> ops, boolean forward) {
+    if (MapModel.needed(ops)) {
+      return MapModel.check(ops);
+    }
     Partition f = new Partition(ops.toArray());
     int keys = f.names.size();
     Integer[] order = new Integer[keys];
@@ -2556,6 +2565,7 @@ final class Linearizability {
         case DELETE -> State.ABSENT;
         case PUT -> new State(op.value, op.version);
         case GET -> new State(op.readValue, op.version);
+        case RANGE, TXN -> throw new IllegalStateException("checked by MapModel: " + op);
       };
     }
 

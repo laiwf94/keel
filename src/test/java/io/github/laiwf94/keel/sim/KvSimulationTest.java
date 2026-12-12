@@ -12,10 +12,12 @@ import io.github.laiwf94.keel.replica.StateMachine;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +37,10 @@ class KvSimulationTest {
   }
 
   static Run run(Simulation sim, Simulation.Options opts) {
+    return run(sim, opts, SimKvClient.Mix.KEYS);
+  }
+
+  static Run run(Simulation sim, Simulation.Options opts, SimKvClient.Mix mix) {
     History history = new History();
     List<String> keys = List.of("a", "b", "c");
     List<SimKvClient> clients =
@@ -47,7 +53,8 @@ class KvSimulationTest {
                         history,
                         keys,
                         opts.durationMs() + CLIENTS_AFTER_FAULTS_MS,
-                        i % 2 == 0 ? ReadMode.LINEARIZABLE : ReadMode.LEASE))
+                        i % 2 == 0 ? ReadMode.LINEARIZABLE : ReadMode.LEASE,
+                        mix))
             .toList();
     sim.startAll();
     clients.forEach(SimKvClient::start);
@@ -62,7 +69,11 @@ class KvSimulationTest {
   }
 
   static void checkSeed(long seed, Simulation.Options opts) {
-    Run r = run(seed, opts, () -> new KvMachine(60_000, 1_000));
+    checkSeed(seed, opts, SimKvClient.Mix.KEYS);
+  }
+
+  static void checkSeed(long seed, Simulation.Options opts, SimKvClient.Mix mix) {
+    Run r = run(new Simulation(seed, opts, () -> new KvMachine(60_000, 1_000)), opts, mix);
     Optional<String> violation = Linearizability.check(r.history().ops);
     assertTrue(violation.isEmpty(), () -> violation.get());
     assertTrue(r.completedAfterFaults() > 0, "no operation completed after the faults stopped");
@@ -116,6 +127,209 @@ class KvSimulationTest {
             assertArrayEquals(bytes(leader.machine), bytes(n.machine), id);
           }
         });
+  }
+
+  /** Range reads, TTLs, transactions and expiry sweeps, checked over the whole map. */
+  @Test
+  void rangesTtlsAndTransactionsAreLinearizableUnderFaults() {
+    Seeds.run(200, seed -> checkSeed(seed, Simulation.Options.defaults(), SimKvClient.Mix.WIDE));
+  }
+
+  @Test
+  void rangesTtlsAndTransactionsAreLinearizableOnThreeNodesWithDrift() {
+    Seeds.run(
+        100,
+        seed ->
+            checkSeed(
+                seed,
+                Simulation.Options.defaults().withNodes(3).withDrift(0.1),
+                SimKvClient.Mix.WIDE));
+  }
+
+  /**
+   * The wide mix does what it is for: across seeds, ranges and transactions are answered, clauses
+   * fail as well as hold, and reads see keys gone after their TTL ran out with no delete. Under
+   * faults an unanswered write to a key may take effect at any later time, which hides expiry from
+   * this count for the rest of the run, so it is counted with and without faults.
+   */
+  @Test
+  void wideRunsReadRangesFailClausesAndSeeKeysExpire() {
+    AtomicInteger ranges = new AtomicInteger();
+    AtomicInteger applied = new AtomicInteger();
+    AtomicInteger failed = new AtomicInteger();
+    AtomicInteger expired = new AtomicInteger();
+    AtomicInteger expiredWithoutFaults = new AtomicInteger();
+    LongStream.range(0, 40)
+        .parallel()
+        .forEach(
+            seed -> {
+              History h = wide(seed, Simulation.Options.defaults(), KvSimulationTest::kv).history();
+              List<History.Op> answered =
+                  h.ops.stream().filter(o -> o.ret != History.OPEN).toList();
+              count(ranges, answered.stream().filter(o -> o.kind == History.Kind.RANGE).count());
+              count(
+                  applied,
+                  answered.stream().filter(o -> o.kind == History.Kind.TXN && o.ok).count());
+              count(
+                  failed,
+                  answered.stream().filter(o -> o.kind == History.Kind.TXN && !o.ok).count());
+              count(expired, expiredReads(h.ops));
+              Simulation.Options calm = Simulation.Options.defaults().withFaults(false);
+              count(
+                  expiredWithoutFaults,
+                  expiredReads(wide(seed, calm, KvSimulationTest::kv).history().ops));
+            });
+    System.out.printf(
+        "of 40 seeds: ranges %s, transactions applied %s and failed %s, keys seen to expire %s"
+            + " (without faults %s)%n",
+        ranges, applied, failed, expired, expiredWithoutFaults);
+    assertEquals(40, ranges.get(), "range reads");
+    assertEquals(40, applied.get(), "transactions applied");
+    assertEquals(40, failed.get(), "transactions whose clause failed");
+    assertTrue(expired.get() >= 20, "reads saw a key expire in only " + expired + " of 40");
+    assertTrue(
+        expiredWithoutFaults.get() >= 38,
+        "without faults, reads saw a key expire in only " + expiredWithoutFaults + " of 40");
+  }
+
+  /**
+   * Reads, of a key or a range, that found a key absent although the last write to it that had
+   * returned before the read was called put it with a TTL, and no other write to it, answered or
+   * not, could have taken effect before the read: the key can only have expired.
+   */
+  private static long expiredReads(List<History.Op> ops) {
+    long n = 0;
+    for (History.Op read : ops) {
+      if (read.ret == History.OPEN) {
+        continue;
+      }
+      List<String> absent = new ArrayList<>();
+      if (read.kind == History.Kind.GET && read.readValue == null) {
+        absent.add(read.key);
+      } else if (read.kind == History.Kind.RANGE) {
+        for (String k : List.of("a", "b", "c")) {
+          if (read.range.contains(k) && read.items.stream().noneMatch(i -> i.key().equals(k))) {
+            absent.add(k);
+          }
+        }
+      }
+      for (String key : absent) {
+        History.Op last = null;
+        boolean concurrent = false;
+        for (History.Op w : ops) {
+          if (!writes(w, key)) {
+            continue;
+          }
+          if (w.ret < read.call) {
+            if (w.ok && (last == null || w.ret > last.ret)) {
+              last = w;
+            }
+          } else if (w.call < read.ret) {
+            concurrent = true;
+          }
+        }
+        if (!concurrent && last != null && putsWithTtl(last, key)) {
+          n++;
+        }
+      }
+    }
+    return n;
+  }
+
+  private static boolean writes(History.Op w, String key) {
+    return switch (w.kind) {
+      case PUT, DELETE -> w.key.equals(key);
+      case TXN -> w.mutations.stream().anyMatch(m -> m.key().equals(key));
+      case GET, RANGE -> false;
+    };
+  }
+
+  private static boolean putsWithTtl(History.Op w, String key) {
+    return w.kind == History.Kind.TXN
+        ? w.mutations.stream().anyMatch(m -> m.key().equals(key) && m.ttlMs() > 0)
+        : w.kind == History.Kind.PUT && w.ttlMs > 0;
+  }
+
+  private static KvMachine kv() {
+    return new KvMachine(60_000, 1_000);
+  }
+
+  private static Run wide(long seed, Simulation.Options opts, Supplier<StateMachine> machines) {
+    return run(new Simulation(seed, opts, machines), opts, SimKvClient.Mix.WIDE);
+  }
+
+  /** A replica that changes some commands before applying them, to check the checker. */
+  static final class Rewriting implements StateMachine {
+    final KvMachine inner = new KvMachine(60_000, 1_000);
+    private final UnaryOperator<Command> rewrite;
+
+    Rewriting(UnaryOperator<Command> rewrite) {
+      this.rewrite = rewrite;
+    }
+
+    @Override
+    public byte[] apply(long index, byte[] command) {
+      return inner.apply(index, rewrite.apply(Command.decode(command)).encode());
+    }
+
+    @Override
+    public void snapshot(OutputStream out) throws IOException {
+      inner.snapshot(out);
+    }
+
+    @Override
+    public void restore(InputStream in) throws IOException {
+      inner.restore(in);
+    }
+  }
+
+  /** Keys written with a TTL never expire. */
+  private static Command keepForever(Command c) {
+    if (c.op() == Command.Op.PUT_TTL) {
+      return Command.put(
+          c.timestamp(), c.clientId(), c.seq(), c.key(), c.value(), c.expectedVersion());
+    }
+    if (c.op() == Command.Op.TXN) {
+      List<Command.Mutation> kept =
+          c.mutations().stream()
+              .map(m -> m.ttlMs() > 0 ? Command.Mutation.put(m.key(), m.value()) : m)
+              .toList();
+      return Command.txn(c.timestamp(), c.clientId(), c.seq(), c.compares(), kept);
+    }
+    return c;
+  }
+
+  /** A transaction applies only its first write. */
+  private static Command firstWriteOnly(Command c) {
+    if (c.op() == Command.Op.TXN && c.mutations().size() > 1) {
+      return Command.txn(
+          c.timestamp(), c.clientId(), c.seq(), c.compares(), c.mutations().subList(0, 1));
+    }
+    return c;
+  }
+
+  @Test
+  void checkerCatchesKeysThatOutliveTheirTtl() {
+    assertCaught(() -> new Rewriting(KvSimulationTest::keepForever), "keys outliving their TTL");
+  }
+
+  @Test
+  void checkerCatchesTransactionsThatApplyInPart() {
+    assertCaught(() -> new Rewriting(KvSimulationTest::firstWriteOnly), "partial transactions");
+  }
+
+  private static void assertCaught(Supplier<StateMachine> machines, String what) {
+    AtomicInteger caught = new AtomicInteger();
+    LongStream.range(0, 20)
+        .parallel()
+        .forEach(
+            seed -> {
+              Run r = wide(seed, Simulation.Options.defaults().withFaults(false), machines);
+              if (Linearizability.check(r.history().ops).isPresent()) {
+                caught.incrementAndGet();
+              }
+            });
+    assertTrue(caught.get() >= 15, "the checker noticed " + what + " in only " + caught + " of 20");
   }
 
   @Test
