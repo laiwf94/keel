@@ -407,8 +407,77 @@ final class MapModel {
 
   // The search.
 
-  /** A configuration: the answered operations placed, by return rank, and the state set. */
-  private record Placed(BitSet answered, Set<State> states) {}
+  /**
+   * A configuration: the answered operations placed, by return rank, and the state set. Every rank
+   * below {@code first} is placed, so only the few placed beyond it are kept, as bits from {@code
+   * first}: a failed search can leave tens of thousands of these behind.
+   */
+  private static final class Placed {
+    private final int first;
+    private final long[] beyond;
+    private final Set<State> states;
+
+    private Placed(int first, long[] beyond, Set<State> states) {
+      this.first = first;
+      this.beyond = beyond;
+      this.states = states;
+    }
+
+    static Placed of(BitSet placed, Set<State> states) {
+      int first = placed.nextClearBit(0);
+      return new Placed(first, placed.get(first, placed.length()).toLongArray(), states);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      return o instanceof Placed p
+          && p.first == first
+          && Arrays.equals(p.beyond, beyond)
+          && p.states.equals(states);
+    }
+
+    @Override
+    public int hashCode() {
+      return (first * 31 + Arrays.hashCode(beyond)) * 31 + states.hashCode();
+    }
+  }
+
+  /** The sets of unanswered operations applied by the failed searches of one configuration. */
+  private static final class Failures {
+    private final int words;
+    private long[] sets;
+    private int count;
+
+    Failures(int words) {
+      this.words = words;
+      this.sets = new long[words];
+    }
+
+    void add(BitSet applied) {
+      if ((count + 1) * words > sets.length) {
+        sets = Arrays.copyOf(sets, 2 * sets.length);
+      }
+      long[] bits = applied.toLongArray();
+      System.arraycopy(bits, 0, sets, count * words, bits.length);
+      count++;
+    }
+
+    /** Whether one of them applied no more than {@code applied}. */
+    boolean covers(BitSet applied) {
+      long[] bits = applied.toLongArray();
+      for (int c = 0; c < count; c++) {
+        boolean subset = true;
+        for (int w = 0; w < words && subset; w++) {
+          long have = w < bits.length ? bits[w] : 0;
+          subset = (sets[c * words + w] & ~have) == 0;
+        }
+        if (subset) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
 
   /** A step of the search: the state set it reached, and the moves left to try from there. */
   private static final class Frame {
@@ -485,7 +554,9 @@ final class MapModel {
     BitSet placed = new BitSet(n); // by return rank
     BitSet placedByCall = new BitSet(n);
     BitSet applied = new BitSet(opens.size());
-    Map<Placed, List<BitSet>> failed = new HashMap<>();
+    Map<Placed, Failures> failed = new HashMap<>();
+    Map<Set<State>, Set<State>> interned = new HashMap<>(); // so that equal sets are kept once
+    int words = Math.max(1, (opens.size() + 63) / 64);
     List<Frame> stack = new ArrayList<>();
     stack.add(new Frame(Set.of(State.EMPTY), Integer.MIN_VALUE));
     int deepest = -1;
@@ -509,7 +580,8 @@ final class MapModel {
           continue;
         }
         place(move, placed, placedByCall, applied, callPos, true);
-        if (covered(failed.get(new Placed(placed, next)), applied)) {
+        Failures known = failed.get(Placed.of(placed, next));
+        if (known != null && known.covers(applied)) {
           place(move, placed, placedByCall, applied, callPos, false);
           continue;
         }
@@ -521,9 +593,8 @@ final class MapModel {
         deepest = stack.size();
         report = report(byRank[placed.nextClearBit(0)], f, byRank, opens, placed.cardinality());
       }
-      failed
-          .computeIfAbsent(new Placed((BitSet) placed.clone(), f.states), k -> new ArrayList<>(1))
-          .add((BitSet) applied.clone());
+      Set<State> states = interned.computeIfAbsent(f.states, k -> k);
+      failed.computeIfAbsent(Placed.of(placed, states), k -> new Failures(words)).add(applied);
       stack.remove(stack.size() - 1);
       if (stack.isEmpty()) {
         return Optional.of(report);
@@ -581,27 +652,58 @@ final class MapModel {
     }
   }
 
-  /** Whether a failed search applied no more unanswered operations than {@code applied}. */
-  private static boolean covered(List<BitSet> failures, BitSet applied) {
-    if (failures == null) {
-      return false;
-    }
-    for (BitSet f : failures) {
-      BitSet extra = (BitSet) f.clone();
-      extra.andNot(applied);
-      if (extra.isEmpty()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
+  /**
+   * Every state {@code op} can lead to from any of {@code states}, without those another one {@link
+   * #covers covers}.
+   */
   private static Set<State> stepAll(Set<State> states, History.Op op) {
     Set<State> out = new HashSet<>();
     for (State s : states) {
       out.addAll(step(s, op));
     }
-    return out;
+    if (out.size() < 2) {
+      return out;
+    }
+    List<State> all = new ArrayList<>(out);
+    Set<State> kept = new HashSet<>();
+    for (State a : all) {
+      boolean covered = false;
+      for (State b : all) {
+        // Two different states never cover each other: that would make every field equal.
+        if (!b.equals(a) && covers(b, a)) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        kept.add(a);
+      }
+    }
+    return kept;
+  }
+
+  /**
+   * Whether {@code b} allows everything {@code a} does from here on: the same keys, values and
+   * versions, every deadline at least as loosely bounded, and a clock floor and a last version no
+   * higher. Every bound the model checks is then at least as easy to meet in {@code b}, and every
+   * step keeps that so, so the search can drop {@code a}.
+   */
+  static boolean covers(State b, State a) {
+    if (b.floor() > a.floor() || b.last() > a.last() || b.cells().size() != a.cells().size()) {
+      return false;
+    }
+    for (Map.Entry<String, Cell> e : a.cells().entrySet()) {
+      Cell x = e.getValue();
+      Cell y = b.cells().get(e.getKey());
+      if (y == null
+          || y.version() != x.version()
+          || !y.value().equals(x.value())
+          || y.dLo() > x.dLo()
+          || y.dHi() < x.dHi()) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** What the search saw where it got furthest: the answer it could not reach, and why. */
