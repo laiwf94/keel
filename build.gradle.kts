@@ -38,6 +38,17 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+// Examples in src/examples, built only on the public client API. They are not in the jar; the
+// tests compile against them and run them on live clusters.
+val examples: SourceSet by sourceSets.creating {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+}
+sourceSets.test {
+    compileClasspath += examples.output
+    runtimeClasspath += examples.output
+}
+
 tasks.jar {
     manifest {
         attributes("Main-Class" to "io.github.laiwf94.keel.Main")

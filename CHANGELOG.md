@@ -4,6 +4,21 @@ All notable changes to keel. Dates are when the work landed on main.
 
 ## Unreleased
 
+### Week 4 (2026-11-23 to 2026-11-29, finished 2026-12-13): range scans, TTLs, multi-key transactions and watches
+
+Added
+- `GET /v1/kv?prefix=` and `?start=&end=` read keys in UTF-8 byte order, a page at a time (`limit` up to 10,000, about 4 MiB a page), with an opaque `next_page_token`, `keys_only=true` and the usual `consistency`. The state machine keeps keys in a sorted map; the snapshot format is unchanged.
+- Keys with a TTL: `PUT /v1/kv/{key}?ttl_ms=`. A key's deadline comes from the leader-stamped replicated clock sessions already use, so it expires at the same log index on every replica. The leader sweeps expired keys through the log in batches of at most 1,000 (`keel_ttl_sweeps_total`, `keel_ttl_expired_total`).
+- Multi-key transactions: `POST /v1/txn` with version and value compares (equal, not equal, less, greater) and up to 128 puts, with optional TTLs, and deletes, applied at one log index if every compare holds. A failed compare answers 412 with its position and key. A strict, bounded JSON reader with no dependencies parses the body.
+- `GET /v1/watch?key=` or `?prefix=` streams committed changes as JSON lines from any node, from a given version or from now, with a transaction's changes in one line, progress lines every 5 s, a bounded history ring per node and a bounded buffer per watcher. A watch that asks for a version the node no longer holds gets 410 with the oldest one it does.
+- The simulator checks range reads, TTL expiry and transactions for linearizability with a model of the whole map, under every fault and on three nodes with clock drift.
+- The Java client gains `scan`, `scanAll`, `put` and `putIf` with a TTL, `txn`, and watches that move to another node and resume after the last version read. The command line gains `keel scan`, `keel txn`, `keel watch` and `keel put --ttl`.
+- A configuration service example in `src/examples`, built only on the public client: prefix scans that stay consistent when a publish lands between pages, revisions published as guarded transactions, and subscriptions fed by watches. `ConfigServiceTest` runs it on three nodes with two racing publishers while the leader is killed, and fails unless the subscriber sees every revision once, in order and whole.
+
+Fixed
+- A malformed `%` escape in a query parameter answered 500 instead of 400.
+- A task interrupted by `close()` was treated as a fatal storage error instead of a clean stop (#88).
+
 ### Week 3 (2026-11-16 to 2026-11-22, finished 2026-12-06): encrypted transport, secret rotation and cluster identity
 
 Added

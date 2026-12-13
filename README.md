@@ -158,6 +158,17 @@ $ keel watch --prefix app/ --from 5
 5 put app/build 12
 ```
 
+`src/examples/java/.../examples/ConfigService.java` puts these together into a small configuration service on the public client. Each application's settings live under `config/<app>/keys/` with a revision counter at `config/<app>/rev`. A publish is one transaction that checks the revision it started from and writes the next one with every changed setting, so two publishers cannot both win and no reader sees half a revision. A read pages through the prefix, and if a publish lands between two pages it replays the changes after its first page from a watch, so it still returns one revision. A subscription keeps a copy up to date from a watch and hands out each revision once, in order. `ConfigServiceTest` runs it on three nodes: two publishers race for 40 revisions while a subscriber reads from the leader, the leader is killed at revision 15, and the test fails unless the subscriber sees every revision 1 to 40 exactly once and whole, and a fresh read on a survivor matches it.
+
+```java
+ConfigService config = new ConfigService(client, "config/", 1000);
+ConfigService.Snapshot now = config.read("billing");
+config.publish("billing", now.revision(), Map.of("currency", "EUR"), List.of("legacy-mode"));
+try (ConfigService.Subscription sub = config.subscribe(now)) {
+  sub.next(Duration.ofSeconds(30)).ifPresent(s -> apply(s.values()));
+}
+```
+
 Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.
@@ -286,7 +297,7 @@ bench/run.sh local                                  # benchmark three local JVMs
 scripts/verify-commits.sh                           # run the gate on every commit
 ```
 
-The source is organised by layer: `raft` is the algorithm as a deterministic state machine, `replica` drives it, `kv` is the key-value state machine with sessions, `storage` is the disk format, `net` the peer transport, `server` the event loop and HTTP API, and `client` the Java client. The simulator and the linearizability checker are under `src/test/java/.../sim`.
+The source is organised by layer: `raft` is the algorithm as a deterministic state machine, `replica` drives it, `kv` is the key-value state machine with sessions, `storage` is the disk format, `net` the peer transport, `server` the event loop and HTTP API, and `client` the Java client. `src/examples` holds examples built only on the public client, which the tests run on live clusters. The simulator and the linearizability checker are under `src/test/java/.../sim`.
 
 ## License
 
