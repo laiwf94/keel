@@ -143,6 +143,21 @@ $ curl -sN 'localhost:8081/v1/watch?prefix=app/&from=3'   # resuming after versi
 {"version":5,"events":[]}
 ```
 
+The Java client covers all of this: `scan(Scan.prefix("app/"), token)` and `scanAll` for ranges, `put(key, value, ttl)` for keys that expire, `txn(Txn.create().ifVersion(...).put(...).delete(...))` for transactions, and `watchPrefix("app/", from)` for a watch that moves to another node and resumes after the last version it read when its node goes away. So does the command line:
+
+```sh
+$ keel scan --prefix app/
+app/name	keel
+app/port	8080
+$ keel put locks/report busy --ttl 2s
+version 4
+$ keel txn if app/port version = 3 put app/port 8081 put-ttl app/build 12 1m
+version 5
+$ keel watch --prefix app/ --from 5
+5 put app/port 8081
+5 put app/build 12
+```
+
 Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.

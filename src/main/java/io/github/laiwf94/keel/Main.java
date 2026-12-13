@@ -2,6 +2,12 @@ package io.github.laiwf94.keel;
 
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
+import io.github.laiwf94.keel.client.KeyValue;
+import io.github.laiwf94.keel.client.Page;
+import io.github.laiwf94.keel.client.Scan;
+import io.github.laiwf94.keel.client.Txn;
+import io.github.laiwf94.keel.client.TxnResult;
+import io.github.laiwf94.keel.client.Watch;
 import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
@@ -40,9 +46,19 @@ public final class Main {
       usage: keel <command> [options]
 
         server                     run a node (options or KEEL_* environment variables)
-        put <key> <value>          write a value
+        put <key> <value>          write a value (--ttl 30s to make it expire)
         get <key>                  read a value (--consistency linearizable|lease|stale)
         delete <key>               delete a key
+        scan                       list keys in order, one "key<TAB>value" line each
+                                   (--prefix P, --start K, --end K, --limit N, --keys-only,
+                                   --consistency)
+        txn <clause>...            apply writes together if every condition holds; clauses:
+                                     if <key> version|value =|!=|<|> <operand>
+                                     put <key> <value>    put-ttl <key> <value> <ttl>
+                                     delete <key>
+        watch <key> | watch --prefix P
+                                   print changes as "version put|delete key [value]" lines,
+                                   resuming after a lost node (--from VERSION, --count N)
         status                     show the node's view of the cluster
         members add <id> <peer> <client> | members remove <id>
         load                       write unique keys and record every acknowledged write
@@ -75,7 +91,7 @@ public final class Main {
         String a = argv[i];
         if (a.startsWith("--")) {
           String name = a.substring(2);
-          if (name.equals("join")) {
+          if (name.equals("join") || name.equals("keys-only")) {
             flags.put(name, "true");
             continue;
           }
@@ -137,7 +153,8 @@ public final class Main {
       Args a = new Args(argv, 1, env);
       return switch (argv[0]) {
         case "server" -> server(a, out);
-        case "put", "get", "delete", "status", "members" -> client(argv[0], a, out, err);
+        case "put", "get", "delete", "status", "members", "scan", "txn", "watch" ->
+            client(argv[0], a, out, err);
         case "load" -> Workloads.load(a, out);
         case "verify" -> Workloads.verify(a, out);
         case "bench" -> Workloads.bench(a, out);
@@ -395,8 +412,28 @@ public final class Main {
       switch (cmd) {
         case "put" -> {
           need(p, 2, "put <key> <value>");
-          out.println("version " + c.put(p.get(0), p.get(1).getBytes(StandardCharsets.UTF_8)));
+          byte[] value = p.get(1).getBytes(StandardCharsets.UTF_8);
+          Optional<String> ttl = a.get("ttl");
+          long version =
+              ttl.isEmpty()
+                  ? c.put(p.get(0), value)
+                  : c.put(p.get(0), value, positive(parseDuration(ttl.get(), "ttl"), "ttl"));
+          out.println("version " + version);
         }
+        case "scan" -> scan(c, a, out);
+        case "txn" -> {
+          TxnResult r = c.txn(parseTxn(p));
+          if (!r.succeeded()) {
+            err.println(
+                "condition "
+                    + r.failedCompare()
+                    + r.failedKey().map(k -> " on " + k).orElse("")
+                    + " failed; nothing was written");
+            return 1;
+          }
+          out.println("version " + r.version());
+        }
+        case "watch" -> watch(c, a, out);
         case "get" -> {
           need(p, 1, "get <key>");
           var v = c.get(p.get(0), a.get("consistency", "linearizable"));
@@ -428,6 +465,172 @@ public final class Main {
       }
     }
     return 0;
+  }
+
+  private static Duration positive(Duration d, String flag) throws UsageException {
+    if (d.toMillis() < 1) {
+      throw new UsageException("--" + flag + " must be at least 1ms");
+    }
+    return d;
+  }
+
+  /** Prints the keys of a scan, reading page after page, up to {@code --limit} keys. */
+  private static void scan(KeelClient c, Args a, PrintStream out)
+      throws UsageException, KeelException, InterruptedException {
+    if (!a.positional.isEmpty()) {
+      throw new UsageException("usage: keel scan [--prefix P] [--start K] [--end K]");
+    }
+    long limit = a.integer("limit", Integer.MAX_VALUE);
+    if (limit < 1) {
+      throw new UsageException("--limit must be positive");
+    }
+    boolean keysOnly = a.flags.containsKey("keys-only");
+    Scan scan;
+    try {
+      scan =
+          new Scan(
+              a.flags.getOrDefault("prefix", ""),
+              a.flags.getOrDefault("start", ""),
+              a.get("end"),
+              (int) Math.min(limit, Scan.DEFAULT_LIMIT),
+              keysOnly,
+              a.get("consistency", "linearizable"));
+    } catch (IllegalArgumentException e) {
+      throw new UsageException(e.getMessage());
+    }
+    long printed = 0;
+    Optional<String> token = Optional.empty();
+    do {
+      Page page = c.scan(scan, token);
+      for (KeyValue kv : page.kvs()) {
+        if (printed++ == limit) {
+          return;
+        }
+        out.println(keysOnly ? kv.key() : kv.key() + "\t" + kv.text());
+      }
+      token = page.nextPageToken();
+    } while (token.isPresent() && printed < limit);
+  }
+
+  /** Parses the clauses of {@code keel txn}; each keyword takes a fixed number of words. */
+  static Txn parseTxn(List<String> words) throws UsageException {
+    if (words.isEmpty()) {
+      throw new UsageException("usage: keel txn <clause>...");
+    }
+    Txn t = Txn.create();
+    int i = 0;
+    try {
+      while (i < words.size()) {
+        String w = words.get(i);
+        switch (w) {
+          case "if" -> {
+            clause(words, i, 5, "if <key> version|value <op> <operand>");
+            String key = words.get(i + 1);
+            Txn.Relation rel = relation(words.get(i + 3));
+            String operand = words.get(i + 4);
+            switch (words.get(i + 2)) {
+              case "version" -> {
+                long v;
+                try {
+                  v = Long.parseLong(operand);
+                } catch (NumberFormatException e) {
+                  throw new UsageException("version must be an integer: " + operand);
+                }
+                t.ifVersion(key, rel, v);
+              }
+              case "value" -> t.ifValue(key, rel, operand.getBytes(StandardCharsets.UTF_8));
+              default -> throw new UsageException("if compares version or value");
+            }
+            i += 5;
+          }
+          case "put" -> {
+            clause(words, i, 3, "put <key> <value>");
+            t.put(words.get(i + 1), words.get(i + 2).getBytes(StandardCharsets.UTF_8));
+            i += 3;
+          }
+          case "put-ttl" -> {
+            clause(words, i, 4, "put-ttl <key> <value> <ttl>");
+            t.put(
+                words.get(i + 1),
+                words.get(i + 2).getBytes(StandardCharsets.UTF_8),
+                positive(parseDuration(words.get(i + 3), "ttl"), "ttl"));
+            i += 4;
+          }
+          case "delete" -> {
+            clause(words, i, 2, "delete <key>");
+            t.delete(words.get(i + 1));
+            i += 2;
+          }
+          default -> throw new UsageException("unknown transaction clause " + w);
+        }
+      }
+    } catch (IllegalArgumentException e) {
+      throw new UsageException(e.getMessage());
+    }
+    return t;
+  }
+
+  private static void clause(List<String> words, int at, int n, String usage)
+      throws UsageException {
+    if (words.size() - at < n) {
+      throw new UsageException("usage: " + usage);
+    }
+  }
+
+  private static Txn.Relation relation(String op) throws UsageException {
+    return switch (op) {
+      case "=", "==", "eq" -> Txn.Relation.EQUAL;
+      case "!=", "ne" -> Txn.Relation.NOT_EQUAL;
+      case "<", "lt" -> Txn.Relation.LESS;
+      case ">", "gt" -> Txn.Relation.GREATER;
+      default -> throw new UsageException("comparison must be =, !=, < or >: " + op);
+    };
+  }
+
+  /** Prints changes until interrupted, or until {@code --count} events have been printed. */
+  private static void watch(KeelClient c, Args a, PrintStream out)
+      throws UsageException, KeelException, InterruptedException {
+    List<String> p = a.positional;
+    boolean prefix = a.flags.containsKey("prefix");
+    if (prefix == (p.size() == 1) || p.size() > 1) {
+      throw new UsageException("usage: keel watch <key> | keel watch --prefix P");
+    }
+    long from = 0;
+    if (a.get("from").isPresent()) {
+      try {
+        from = Long.parseLong(a.get("from").get());
+      } catch (NumberFormatException e) {
+        from = -1;
+      }
+      if (from < 1) {
+        throw new UsageException("--from must be a positive version");
+      }
+    }
+    long count = a.integer("count", Integer.MAX_VALUE);
+    if (count < 1) {
+      throw new UsageException("--count must be positive");
+    }
+    Watch.Target target;
+    try {
+      target = prefix ? Watch.Target.prefix(a.flags.get("prefix")) : Watch.Target.key(p.get(0));
+    } catch (IllegalArgumentException e) {
+      throw new UsageException(e.getMessage());
+    }
+    long printed = 0;
+    try (Watch w = c.watch(target, from, Watch.DEFAULT_IDLE_TIMEOUT)) {
+      while (printed < count) {
+        Watch.Batch b = w.next();
+        for (Watch.Event e : b.events()) {
+          out.println(
+              b.version()
+                  + (e.deleted() ? " delete " + e.key() : " put " + e.key() + " " + e.text()));
+          if (++printed == count) {
+            break;
+          }
+        }
+        out.flush();
+      }
+    }
   }
 
   static void need(List<String> p, int n, String usage) throws UsageException {

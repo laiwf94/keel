@@ -144,6 +144,117 @@ class MainTest {
   }
 
   @Test
+  void scanTxnWatchAndTtlCommands() throws Exception {
+    try (ClusterAccess c = new ClusterAccess(tmp.resolve("c"), 3).startAll()) {
+      c.leaderId();
+      Map<String, String> env = Map.of("KEEL_ENDPOINTS", c.endpoints());
+      assertEquals(0, run(env, "put", "app/port", "8080"));
+      long port = Long.parseLong(out().trim().substring("version ".length()));
+      assertEquals(0, run(env, "put", "app/name", "keel"));
+      assertEquals(0, run(env, "put", "zone", "eu"));
+      assertEquals(0, run(env, "scan", "--prefix", "app/"));
+      assertEquals("app/name\tkeel\napp/port\t8080\n", out());
+      assertEquals(0, run(env, "scan", "--keys-only", "--limit", "2"));
+      assertEquals("app/name\napp/port\n", out());
+      assertEquals(0, run(env, "scan", "--start", "app/p", "--end", "zzz", "--keys-only"));
+      assertEquals("app/port\nzone\n", out());
+      assertEquals(0, run(env, "scan", "--prefix", "none/"));
+      assertEquals("", out());
+
+      assertEquals(
+          0,
+          run(
+              env,
+              "txn",
+              "if",
+              "app/port",
+              "version",
+              "=",
+              Long.toString(port),
+              "if",
+              "app/name",
+              "value",
+              "!=",
+              "other",
+              "put",
+              "app/port",
+              "8081",
+              "put-ttl",
+              "app/build",
+              "12",
+              "1h",
+              "delete",
+              "zone"));
+      long txn = Long.parseLong(out().trim().substring("version ".length()));
+      assertEquals(0, run(env, "scan", "--keys-only"));
+      assertEquals("app/build\napp/name\napp/port\n", out());
+      assertEquals(
+          1, run(env, "txn", "if", "app/port", "version", "lt", "1", "put", "app/port", "1"));
+      assertEquals("condition 0 on app/port failed; nothing was written\n", err());
+      assertEquals(0, run(env, "get", "app/port"));
+      assertEquals("8081\n", out());
+
+      assertEquals(0, run(env, "put", "lock", "me", "--ttl", "300ms"));
+      long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+      while (run(env, "get", "lock") == 0) {
+        assertTrue(System.nanoTime() < deadline, "the key expires");
+        Thread.sleep(50);
+      }
+
+      // From the first write: the watch prints the history and stops after --count events.
+      assertEquals(0, run(env, "watch", "--prefix", "app/", "--from", "1", "--count", "4"));
+      assertEquals(
+          List.of(
+              port + " put app/port 8080",
+              (port + 1) + " put app/name keel",
+              txn + " put app/port 8081",
+              txn + " put app/build 12"),
+          List.of(out().split("\n")));
+      assertEquals(0, run(env, "watch", "app/port", "--from", "1", "--count", "2"));
+      assertEquals(port + " put app/port 8080\n" + txn + " put app/port 8081\n", out());
+      assertEquals(0, run(env, "watch", "zone", "--from", "1", "--count", "2"));
+      assertTrue(out().endsWith(txn + " delete zone\n"), out());
+    }
+  }
+
+  @Test
+  void scanTxnAndWatchUsageErrors() {
+    Map<String, String> env = Map.of("KEEL_ENDPOINTS", "http://127.0.0.1:1");
+    for (String[] bad :
+        new String[][] {
+          {"put", "k", "v", "--ttl", "0ms"},
+          {"put", "k", "v", "--ttl", "soon"},
+          {"scan", "app/"},
+          {"scan", "--limit", "0"},
+          {"scan", "--limit", "x"},
+          {"txn"},
+          {"txn", "if", "k", "version", "="},
+          {"txn", "if", "k", "version", "~", "1"},
+          {"txn", "if", "k", "version", "=", "one"},
+          {"txn", "if", "k", "size", "=", "1"},
+          {"txn", "if", "k", "version", "=", "-1"},
+          {"txn", "put", "k"},
+          {"txn", "put-ttl", "k", "v", "0s"},
+          {"txn", "delete"},
+          {"txn", "delete", ""},
+          {"txn", "rename", "a", "b"},
+          {"watch"},
+          {"watch", "a", "b"},
+          {"watch", "a", "--prefix", "p"},
+          {"watch", ""},
+          {"watch", "a", "--from", "0"},
+          {"watch", "a", "--from", "x"},
+          {"watch", "a", "--count", "0"},
+        }) {
+      assertEquals(2, run(env, bad), String.join(" ", bad));
+    }
+    assertEquals(1, run(env, "scan", "--retry-for", "100ms"));
+    assertTrue(err().contains("gave up"), err());
+    assertEquals(1, run(env, "watch", "--prefix", "", "--retry-for", "100ms"));
+    assertTrue(err().contains("watch gave up"), err());
+  }
+
+  @Test
   void usageErrors() {
     Map<String, String> env = Map.of();
     assertEquals(2, run(env));

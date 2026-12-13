@@ -35,4 +35,22 @@ public class KeelException extends Exception {
       return currentVersion;
     }
   }
+
+  /**
+   * A watch asked for changes older than the node still holds, or fell that far behind. Read the
+   * keys again and watch from the read's applied index plus one.
+   */
+  public static final class Compacted extends KeelException {
+    private static final long serialVersionUID = 1L;
+    private final long oldestVersion;
+
+    public Compacted(long oldestVersion) {
+      super("watch history compacted; oldest version held is " + oldestVersion, 410, false);
+      this.oldestVersion = oldestVersion;
+    }
+
+    public long oldestVersion() {
+      return oldestVersion;
+    }
+  }
 }

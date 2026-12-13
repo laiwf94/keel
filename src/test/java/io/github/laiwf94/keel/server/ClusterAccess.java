@@ -17,6 +17,14 @@ public final class ClusterAccess implements AutoCloseable {
     return this;
   }
 
+  /** Watch progress interval and history bounds for every node started from now on. */
+  public ClusterAccess watches(java.time.Duration progress, int historyChanges) {
+    cluster.watches =
+        new KeelServer.Watches(
+            progress, historyChanges, KeelServer.Watches.DEFAULTS.historyBytes());
+    return this;
+  }
+
   public ClusterAccess startAll() throws IOException {
     cluster.startAll();
     return this;
