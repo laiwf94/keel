@@ -41,6 +41,10 @@ class WatchApiTest {
   String leader;
   String follower;
   final HttpClient http = HttpClient.newHttpClient();
+  // The session the writes go through, so that a write retried across a leader change applies
+  // once.
+  long client;
+  long seq;
 
   @BeforeAll
   void start() throws Exception {
@@ -50,6 +54,44 @@ class WatchApiTest {
     cluster.startAll();
     leader = cluster.leaderId();
     follower = cluster.ports.keySet().stream().filter(k -> !k.equals(leader)).findFirst().get();
+    HttpResponse<String> s = write("POST", "/v1/sessions", null, false);
+    assertEquals(201, s.statusCode(), s.body());
+    client = number(s.body(), "client_id");
+  }
+
+  /**
+   * Sends a write to whichever node leads now, as a client would: on a redirect, a 503 or a dropped
+   * connection it asks again, with the same sequence number when {@code session} is set, until it
+   * gets another answer. On a slow machine the cluster can change leader while a test writes; the
+   * watch tests are not about that.
+   */
+  HttpResponse<String> write(String method, String path, String body, boolean session)
+      throws Exception {
+    long n = session ? ++seq : 0;
+    long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+    while (true) {
+      HttpRequest.Builder b =
+          req(cluster.leaderId(), path)
+              .method(
+                  method,
+                  body == null
+                      ? HttpRequest.BodyPublishers.noBody()
+                      : HttpRequest.BodyPublishers.ofString(body));
+      if (session) {
+        b.header("Keel-Client", Long.toString(client)).header("Keel-Seq", Long.toString(n));
+      }
+      try {
+        HttpResponse<String> r = send(b.build());
+        if ((r.statusCode() != 503 && r.statusCode() != 307) || System.nanoTime() > deadline) {
+          return r;
+        }
+      } catch (IOException e) {
+        if (System.nanoTime() > deadline) {
+          throw e;
+        }
+      }
+      Thread.sleep(50);
+    }
   }
 
   @AfterAll
@@ -68,22 +110,20 @@ class WatchApiTest {
   }
 
   long put(String key, String value) throws Exception {
-    HttpResponse<String> r =
-        send(req(leader, "/v1/kv/" + key).PUT(HttpRequest.BodyPublishers.ofString(value)).build());
+    HttpResponse<String> r = write("PUT", "/v1/kv/" + key, value, true);
     assertEquals(200, r.statusCode(), r.body());
     return number(r.body(), "version");
   }
 
   /** Deletes a key and returns the version it had. */
   long delete(String key) throws Exception {
-    HttpResponse<String> r = send(req(leader, "/v1/kv/" + key).DELETE().build());
+    HttpResponse<String> r = write("DELETE", "/v1/kv/" + key, null, true);
     assertEquals(200, r.statusCode(), r.body());
     return number(r.body(), "deleted_version");
   }
 
   long txn(String body) throws Exception {
-    HttpResponse<String> r =
-        send(req(leader, "/v1/txn").POST(HttpRequest.BodyPublishers.ofString(body)).build());
+    HttpResponse<String> r = write("POST", "/v1/txn", body, true);
     assertEquals(200, r.statusCode(), r.body());
     return number(r.body(), "version");
   }
