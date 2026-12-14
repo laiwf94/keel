@@ -8,7 +8,8 @@ You need Docker and a JDK 21.
 
 ```sh
 export KEEL_CLUSTER_SECRET=$(openssl rand -hex 24)
-docker compose up -d --build --wait     # three nodes, HTTP on localhost:8081-8083
+docker compose build keel1              # one image, keel:local, for all three nodes
+docker compose up -d --wait             # three nodes, HTTP on localhost:8081-8083
 ./gradlew jar                           # the command-line client
 export KEEL_ENDPOINTS=http://localhost:8081,http://localhost:8082,http://localhost:8083
 java -jar build/libs/keel-0.1.0.jar put greeting hello

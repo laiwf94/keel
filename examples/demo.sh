@@ -91,7 +91,10 @@ new_leader_after() {
 
 say "building the client and starting three nodes"
 ./gradlew -q jar
-docker compose up -d --build --wait >"$work/up.log" 2>&1 || { cat "$work/up.log"; fail "cluster did not start"; }
+# Every node runs keel:local, so build it once: building it for each service downloads the build
+# plugins three times in parallel, which is enough for a registry to answer 429.
+docker compose build keel1 >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "the image did not build"; }
+docker compose up -d --no-build --wait >"$work/up.log" 2>&1 || { cat "$work/up.log"; fail "cluster did not start"; }
 wait_for "a leader" 60 leader 8081 8082 8083 >/dev/null
 show
 

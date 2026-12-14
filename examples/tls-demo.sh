@@ -196,7 +196,8 @@ done
 say "starting three nodes with TLS on every connection"
 if [[ ${KEEL_DEMO_BUILD:-1} != 0 ]]; then
   ./gradlew -q jar
-  compose build >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "the image did not build"; }
+  # One build for all three nodes, which share the keel:local image.
+  compose build keel1 >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "the image did not build"; }
 fi
 compose up -d --wait >"$work/up.log" 2>&1 || { cat "$work/up.log"; fail "cluster did not start"; }
 wait_for "a leader" 60 leader 8081 8082 8083 >/dev/null

@@ -94,7 +94,9 @@ case $mode in
     endpoints=$scheme://127.0.0.1:18101,$scheme://127.0.0.1:18102,$scheme://127.0.0.1:18103
     ;;
   docker)
-    KEEL_CLUSTER_SECRET=$secret docker compose up -d --build --wait >/dev/null
+    # The nodes share one image; build it once rather than once per service.
+    KEEL_CLUSTER_SECRET=$secret docker compose build keel1 >/dev/null
+    KEEL_CLUSTER_SECRET=$secret docker compose up -d --no-build --wait >/dev/null
     endpoints=http://localhost:8081,http://localhost:8082,http://localhost:8083
     tls_client=()
     ;;
