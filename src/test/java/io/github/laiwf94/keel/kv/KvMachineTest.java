@@ -218,9 +218,13 @@ class KvMachineTest {
       Command c =
           switch (r.nextInt(4)) {
             case 0 -> Command.register(i * 3);
-            case 1 ->
-                Command.put(
-                    i * 3, r.nextInt(5), 1 + r.nextInt(3), "k" + r.nextInt(20), b("v" + i), -1);
+            case 1 -> {
+              // Sessions with several requests in flight, some acknowledging, in any order.
+              long client = r.nextInt(5);
+              long seq = 1L + r.nextInt(80);
+              Command put = Command.put(i * 3, client, seq, "k" + r.nextInt(20), b("v" + i), -1);
+              yield client > 0 && r.nextBoolean() ? put.withAcked(r.nextLong(seq)) : put;
+            }
             case 2 -> Command.delete(i * 3, 0, 0, "k" + r.nextInt(20), r.nextInt(3) - 1);
             default -> Command.put(i * 3, 0, 0, "k" + r.nextInt(20), b("w" + i), r.nextInt(50));
           };
@@ -699,5 +703,231 @@ class KvMachineTest {
     assertThrows(CodecException.class, () -> Command.decode(badExpire));
     KvMachine m = new KvMachine(60_000, 10);
     assertEquals(new Result(Result.Status.INVALID, 0), Result.decode(m.apply(1, badExpire)));
+  }
+
+  static Command put(long client, long seq, long acked, String key, String value) {
+    return Command.put(50, client, seq, key, b(value), -1).withAcked(acked);
+  }
+
+  @Test
+  void aWindowOfRequestsAppliesOnceEachInAnyOrderAndRetriesGetTheirOwnResults() {
+    KvMachine m = new KvMachine(60_000, 10);
+    long c = apply(m, 1, Command.register(10)).version();
+    // Requests 1 to 4 are in flight together and reach the log as 3, 1, 4, 2.
+    assertEquals(new Result(Result.Status.OK, 2), apply(m, 2, put(c, 3, 0, "c", "3")));
+    assertEquals(new Result(Result.Status.OK, 3), apply(m, 3, put(c, 1, 0, "a", "1")));
+    assertEquals(new Result(Result.Status.OK, 4), apply(m, 4, put(c, 4, 0, "d", "4")));
+    assertEquals(new Result(Result.Status.OK, 5), apply(m, 5, put(c, 2, 0, "b", "2")));
+    // Someone overwrites every key; retries of all four, in yet another order, change nothing
+    // and get the result of their first application.
+    for (int i = 0; i < 4; i++) {
+      apply(m, 6 + i, Command.put(60, 0, 0, "abcd".substring(i, i + 1), b("x"), -1));
+    }
+    long index = 10;
+    for (long seq : new long[] {2, 4, 1, 3}) {
+      Result r = apply(m, index++, put(c, seq, 0, "abcd".substring((int) seq - 1, (int) seq), "!"));
+      assertEquals(Result.Status.OK, r.status());
+      assertEquals(new long[] {3, 5, 2, 4}[(int) seq - 1], r.version());
+    }
+    for (String k : new String[] {"a", "b", "c", "d"}) {
+      assertEquals("x", value(m, k));
+    }
+    // Request 6 says the client has the answers up to 2: retries of 1 and 2 are now stale, while
+    // 3 and 4 still return their results and 5, never seen, applies.
+    assertEquals(Result.Status.OK, apply(m, index++, put(c, 6, 2, "f", "6")).status());
+    assertEquals(Result.Status.STALE, apply(m, index++, put(c, 1, 0, "a", "!")).status());
+    assertEquals(Result.Status.STALE, apply(m, index++, put(c, 2, 0, "b", "!")).status());
+    assertEquals(new Result(Result.Status.OK, 2), apply(m, index++, put(c, 3, 2, "c", "!")));
+    assertEquals(new Result(Result.Status.OK, 4), apply(m, index++, put(c, 4, 2, "d", "!")));
+    long five = index;
+    assertEquals(new Result(Result.Status.OK, five), apply(m, index++, put(c, 5, 2, "e", "5")));
+    assertEquals(new Result(Result.Status.OK, five), apply(m, index++, put(c, 5, 4, "e", "!")));
+    assertEquals("5", value(m, "e"));
+    assertEquals("x", value(m, "c"));
+  }
+
+  @Test
+  void failuresAndTransactionsAreRememberedPerRequestInTheWindow() {
+    KvMachine m = new KvMachine(60_000, 10);
+    long c = apply(m, 1, Command.register(10)).version();
+    apply(m, 2, Command.put(10, 0, 0, "k", b("v"), -1));
+    Command conflict = Command.put(20, c, 2, "k", b("w"), 99).withAcked(0);
+    Command txn =
+        Command.txn(
+                20,
+                c,
+                1,
+                java.util.List.of(Command.Compare.version("k", Command.Relation.EQUAL, 2)),
+                java.util.List.of(Command.Mutation.put("t", b("1"))))
+            .withAcked(0);
+    assertEquals(new Result(Result.Status.CONFLICT, 2), apply(m, 3, conflict));
+    assertEquals(new Result(Result.Status.OK, 4), apply(m, 4, txn));
+    // k now has version 4, so the clause would fail and the conflict would read 4 on a fresh
+    // application; the retries return what happened the first time.
+    assertEquals(new Result(Result.Status.CONFLICT, 2), apply(m, 5, conflict));
+    assertEquals(new Result(Result.Status.OK, 4), apply(m, 6, txn));
+    assertEquals(new Result(Result.Status.OK, 4), apply(m, 7, Command.decode(txn.encode())));
+  }
+
+  @Test
+  void theWindowHoldsAtMostItsSizeAndOlderRequestsBecomeStaleNotDuplicated() {
+    KvMachine m = new KvMachine(60_000, 10);
+    long c = apply(m, 1, Command.register(10)).version();
+    int w = KvMachine.WINDOW;
+    // A client that never acknowledges anything sends 1 to WINDOW: all are kept.
+    for (int seq = 1; seq <= w; seq++) {
+      assertEquals(Result.Status.OK, apply(m, 1 + seq, put(c, seq, 0, "k" + seq, "v")).status());
+    }
+    for (int seq = 1; seq <= w; seq++) {
+      assertEquals(
+          new Result(Result.Status.OK, 1 + seq),
+          apply(m, 1000 + seq, put(c, seq, 0, "k" + seq, "again")));
+    }
+    // WINDOW + 3 pushes 1 to 3 out; their retries are refused rather than applied a second time.
+    long index = 2000;
+    assertEquals(Result.Status.OK, apply(m, index++, put(c, w + 3, 0, "far", "v")).status());
+    for (int seq = 1; seq <= 3; seq++) {
+      assertEquals(Result.Status.STALE, apply(m, index++, put(c, seq, 0, "k" + seq, "!")).status());
+      assertEquals("v", value(m, "k" + seq));
+    }
+    assertEquals(new Result(Result.Status.OK, 5), apply(m, index++, put(c, 4, 0, "k4", "!")));
+    // WINDOW + 1, skipped so far, still applies once.
+    long skipped = index;
+    assertEquals(
+        new Result(Result.Status.OK, skipped), apply(m, index++, put(c, w + 1, 0, "s", "1")));
+    assertEquals(
+        new Result(Result.Status.OK, skipped), apply(m, index++, put(c, w + 1, 0, "s", "2")));
+    assertEquals("1", value(m, "s"));
+    // A request far beyond the window empties it.
+    assertEquals(Result.Status.OK, apply(m, index++, put(c, 10 * w, 0, "far", "v")).status());
+    assertEquals(Result.Status.STALE, apply(m, index++, put(c, w + 3, 0, "far", "!")).status());
+  }
+
+  @Test
+  void requestsWithoutAnAcknowledgementKeepTheOneInFlightRules() {
+    KvMachine m = new KvMachine(60_000, 10);
+    long c = apply(m, 1, Command.register(10)).version();
+    Command first = Command.put(10, c, 1, "k", b("1"), -1);
+    assertEquals(0, first.acked());
+    assertEquals(new Result(Result.Status.OK, 2), apply(m, 2, first));
+    // Request 3 without an acknowledgement means the client has everything up to 2, so request
+    // 2, which never applied, is refused as stale and 1 can no longer be retried.
+    assertEquals(
+        new Result(Result.Status.OK, 3), apply(m, 3, Command.put(10, c, 3, "k", b("3"), -1)));
+    assertEquals(Result.Status.STALE, apply(m, 4, Command.put(10, c, 2, "k", b("2"), -1)).status());
+    assertEquals(Result.Status.STALE, apply(m, 5, Command.put(10, c, 1, "k", b("1"), -1)).status());
+    assertEquals(
+        new Result(Result.Status.OK, 3), apply(m, 6, Command.put(10, c, 3, "k", b("x"), -1)));
+    assertEquals("3", value(m, "k"));
+  }
+
+  @Test
+  void theAcknowledgementIsEncodedOnlyWhenItIsNotTheDefault() {
+    Command plain = Command.put(7, 3, 4, "k", b("v"), 9);
+    assertEquals(3, plain.acked());
+    assertArrayEquals(plain.encode(), plain.withAcked(3).encode());
+    Command acked = plain.withAcked(1);
+    byte[] bytes = acked.encode();
+    assertEquals(plain.encode().length + 8, bytes.length);
+    assertEquals(1, Command.decode(bytes).acked());
+    assertArrayEquals(bytes, Command.decode(bytes).encode());
+    Command del = Command.delete(7, 3, 9, "k", -1).withAcked(0);
+    assertEquals(0, Command.decode(del.encode()).acked());
+    assertEquals(Command.Op.DELETE, Command.decode(del.encode()).op());
+    Command ttl = Command.putWithTtl(7, 3, 9, "k", b("v"), -1, 100).withAcked(5);
+    assertEquals(5, Command.decode(ttl.encode()).acked());
+    assertEquals(100, Command.decode(ttl.encode()).ttlMs());
+    assertEquals(0, Command.register(1).acked());
+    assertEquals(0, Command.put(1, 0, 0, "k", b("v"), -1).acked());
+    // An acknowledgement must be below the request's own number, and only sessions have one.
+    assertThrows(IllegalArgumentException.class, () -> plain.withAcked(4));
+    assertThrows(IllegalArgumentException.class, () -> plain.withAcked(-1));
+    assertThrows(
+        IllegalArgumentException.class, () -> Command.put(1, 0, 0, "k", b("v"), -1).withAcked(0));
+    ByteWriter tooHigh =
+        new ByteWriter().writeByte(3).writeLong(7).writeLong(3).writeLong(4).writeString("k");
+    tooHigh.writeLong(-1).writeLong(4);
+    assertThrows(CodecException.class, () -> Command.decode(tooHigh.toByteArray()));
+    // The default written out is refused, so every command has one encoding.
+    ByteWriter redundant =
+        new ByteWriter().writeByte(3).writeLong(7).writeLong(3).writeLong(4).writeString("k");
+    redundant.writeLong(-1).writeLong(3);
+    assertThrows(CodecException.class, () -> Command.decode(redundant.toByteArray()));
+    ByteWriter outside =
+        new ByteWriter().writeByte(3).writeLong(7).writeLong(0).writeLong(0).writeString("k");
+    outside.writeLong(-1).writeLong(0);
+    assertThrows(CodecException.class, () -> Command.decode(outside.toByteArray()));
+    KvMachine m = new KvMachine(60_000, 10);
+    assertEquals(
+        new Result(Result.Status.INVALID, 0), Result.decode(m.apply(1, redundant.toByteArray())));
+  }
+
+  @Test
+  void windowsSurviveASnapshotAndSessionsFromBeforeWindowsStillRestore() {
+    KvMachine m = new KvMachine(60_000, 10);
+    long a = apply(m, 1, Command.register(10)).version();
+    long b = apply(m, 2, Command.register(10)).version();
+    long idle = apply(m, 3, Command.register(10)).version();
+    apply(m, 4, put(a, 5, 2, "a5", "v"));
+    apply(m, 5, put(a, 3, 2, "a3", "v"));
+    apply(m, 6, put(a, 40, 2, "a40", "v"));
+    apply(m, 7, put(b, 1, 0, "b1", "v"));
+    KvMachine copy = new KvMachine(60_000, 10);
+    restore(copy, bytes(m));
+    assertArrayEquals(bytes(m), bytes(copy));
+    assertEquals(3, copy.sessionCount());
+    for (KvMachine x : new KvMachine[] {m, copy}) {
+      assertEquals(new Result(Result.Status.OK, 5), apply(x, 8, put(a, 3, 2, "a3", "!")));
+      assertEquals(new Result(Result.Status.OK, 4), apply(x, 9, put(a, 5, 2, "a5", "!")));
+      assertEquals(new Result(Result.Status.OK, 6), apply(x, 10, put(a, 40, 2, "a40", "!")));
+      assertEquals(new Result(Result.Status.OK, 7), apply(x, 11, put(b, 1, 0, "b1", "!")));
+      assertEquals(Result.Status.STALE, apply(x, 12, put(a, 2, 1, "a2", "!")).status());
+      assertEquals(new Result(Result.Status.OK, 13), apply(x, 13, put(a, 4, 2, "a4", "v")));
+      assertEquals(new Result(Result.Status.OK, 14), apply(x, 14, put(idle, 1, 0, "i", "v")));
+    }
+    assertArrayEquals(bytes(m), bytes(copy));
+
+    // A snapshot from before windows: session 7 last applied request 3 with result OK 9, and
+    // session 8 registered and never wrote. Both restore, with request 3's result still kept.
+    ByteWriter old = new ByteWriter().writeLong(100).writeInt(0).writeInt(2);
+    old.writeLong(7).writeLong(3).writeLong(100).writeBoolean(true);
+    old.writeByte(0).writeLong(9);
+    old.writeLong(8).writeLong(0).writeLong(100).writeBoolean(false);
+    KvMachine fromOld = new KvMachine(60_000, 10);
+    restore(fromOld, old.toByteArray());
+    assertEquals(2, fromOld.sessionCount());
+    assertEquals(new Result(Result.Status.OK, 9), apply(fromOld, 20, put(7, 3, 2, "k", "!")));
+    assertEquals(Result.Status.STALE, apply(fromOld, 21, put(7, 2, 1, "k", "!")).status());
+    assertEquals(new Result(Result.Status.OK, 22), apply(fromOld, 22, put(8, 1, 0, "k", "v")));
+    assertEquals(null, fromOld.get("x").orElse(null));
+
+    // Results for an unknown session, outside the window, repeated, or an empty list are refused
+    // and leave the machine as it was.
+    byte[] before = bytes(fromOld);
+    for (long[] bad :
+        new long[][] {
+          {9, 1, 3}, // no session 9
+          {7, 1, 3}, // request 3 is at the floor
+          {7, 1, 4 + KvMachine.WINDOW}, // beyond the window
+          {7, 2, 4, 4}, // repeated
+          {7, 0}, // empty
+        }) {
+      ByteWriter w = new ByteWriter().writeLong(100).writeInt(0).writeInt(1);
+      w.writeLong(7).writeLong(3).writeLong(100).writeBoolean(false).writeInt(0);
+      w.writeInt(1).writeLong(bad[0]).writeInt((int) bad[1]);
+      for (int i = 2; i < bad.length; i++) {
+        w.writeLong(bad[i]).writeByte(0).writeLong(1);
+      }
+      assertThrows(CodecException.class, () -> restore(fromOld, w.toByteArray()), "" + bad[0]);
+    }
+    ByteWriter twice = new ByteWriter().writeLong(100).writeInt(0).writeInt(1);
+    twice.writeLong(7).writeLong(3).writeLong(100).writeBoolean(false).writeInt(0).writeInt(2);
+    twice.writeLong(7).writeInt(1).writeLong(4).writeByte(0).writeLong(1);
+    twice.writeLong(7).writeInt(1).writeLong(5).writeByte(0).writeLong(1);
+    assertThrows(CodecException.class, () -> restore(fromOld, twice.toByteArray()));
+    ByteWriter zero = new ByteWriter().writeLong(100).writeInt(0).writeInt(1);
+    zero.writeLong(7).writeLong(0).writeLong(100).writeBoolean(true).writeByte(0).writeLong(1);
+    assertThrows(CodecException.class, () -> restore(fromOld, zero.toByteArray()));
+    assertArrayEquals(before, bytes(fromOld));
   }
 }

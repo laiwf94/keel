@@ -24,11 +24,16 @@ import java.util.TreeSet;
  * The replicated key-value store, with client sessions for exactly-once writes (thesis section
  * 6.3).
  *
- * <p>A client registers once and then numbers its requests. The machine remembers, per session, the
- * highest sequence number applied and its result. A retry of that request returns the stored result
- * instead of applying again; anything older is refused as stale. Sessions expire after a period
- * without requests, measured with the leader timestamps carried in the log, never the local clock,
- * so every replica expires the same sessions at the same index.
+ * <p>A client registers once and then numbers its requests, and may have up to {@link #WINDOW} of
+ * them in flight. Each request also says up to which number the client has every answer ({@link
+ * Command#acked()}). The machine keeps, per session, that floor and the result of every request
+ * above it that has applied, whatever order they applied in. A retry of one of those returns the
+ * stored result instead of applying again; a request at or below the floor is refused as stale. A
+ * request more than {@link #WINDOW} above the floor raises the floor to make room, so a session
+ * never holds more than {@link #WINDOW} results, and a later retry of a request that falls below is
+ * refused as stale rather than applied twice. Sessions expire after a period without requests,
+ * measured with the leader timestamps carried in the log, never the local clock, so every replica
+ * expires the same sessions at the same index.
  *
  * <p>Keys are kept sorted in {@link #KEY_ORDER}, the order of their UTF-8 bytes, so ranges and
  * prefixes can be read in order and in pages with {@link #scan}.
@@ -167,15 +172,67 @@ public final class KvMachine implements StateMachine {
     return a.length() - b.length();
   }
 
-  private static final class Session {
-    long lastSeq;
-    long lastActive;
-    Result lastResult;
+  /** The most requests of one session whose results the machine keeps at a time. */
+  public static final int WINDOW = 64;
 
-    Session(long lastSeq, long lastActive, Result lastResult) {
-      this.lastSeq = lastSeq;
+  /**
+   * A client session. Results of requests numbered from {@code floor + 1} to {@code floor +
+   * results.length} sit at {@code seq & (results.length - 1)}, so each number in that range has its
+   * own slot. The array starts with one slot, which is all a client with one request in flight ever
+   * needs, and doubles up to {@link #WINDOW} as the client has more in flight.
+   */
+  private static final class Session {
+    long floor;
+    long lastActive;
+    Result[] results = new Result[1];
+
+    Session(long floor, long lastActive) {
+      this.floor = floor;
       this.lastActive = lastActive;
-      this.lastResult = lastResult;
+    }
+
+    /** The stored result of request {@code seq}, which is above the floor, if it has applied. */
+    Result result(long seq) {
+      return seq - floor <= results.length ? results[slot(seq)] : null;
+    }
+
+    int slot(long seq) {
+      return (int) (seq & (results.length - 1));
+    }
+
+    /** Forgets the results of requests numbered {@code to} or lower. */
+    void raiseFloor(long to) {
+      if (to <= floor) {
+        return;
+      }
+      if (to - floor >= results.length) {
+        Arrays.fill(results, null);
+      } else {
+        for (long seq = floor + 1; seq <= to; seq++) {
+          results[slot(seq)] = null;
+        }
+      }
+      floor = to;
+    }
+
+    /**
+     * Stores the result of request {@code seq}, from {@code floor + 1} to {@code floor + WINDOW}.
+     */
+    void store(long seq, Result r) {
+      long span = seq - floor;
+      if (span > results.length) {
+        int size = results.length;
+        while (size < span) {
+          size <<= 1;
+        }
+        Result[] old = results;
+        long oldFloor = floor;
+        results = new Result[size];
+        for (long s = oldFloor + 1; s <= oldFloor + old.length; s++) {
+          results[slot(s)] = old[(int) (s & (old.length - 1))];
+        }
+      }
+      results[slot(seq)] = r;
     }
   }
 
@@ -247,7 +304,7 @@ public final class KvMachine implements StateMachine {
       return new Result(Result.Status.OK, removeExpired(c.maxExpired()));
     }
     if (c.op() == Command.Op.REGISTER) {
-      sessions.put(index, new Session(0, clock, null));
+      sessions.put(index, new Session(0, clock));
       while (sessions.size() > maxSessions) {
         Iterator<Long> it = sessions.keySet().iterator();
         it.next();
@@ -262,17 +319,19 @@ public final class KvMachine implements StateMachine {
         return new Result(Result.Status.SESSION_EXPIRED, 0);
       }
       s.lastActive = clock;
-      if (c.seq() == s.lastSeq) {
-        return s.lastResult;
-      }
-      if (c.seq() < s.lastSeq) {
+      s.raiseFloor(c.acked());
+      if (c.seq() <= s.floor) {
         return new Result(Result.Status.STALE, 0);
       }
+      Result stored = s.result(c.seq());
+      if (stored != null) {
+        return stored;
+      }
+      s.raiseFloor(c.seq() - WINDOW);
     }
     Result r = write(index, c);
     if (s != null) {
-      s.lastSeq = c.seq();
-      s.lastResult = r;
+      s.store(c.seq(), r);
     }
     return r;
   }
@@ -464,11 +523,26 @@ public final class KvMachine implements StateMachine {
     return sessions.size();
   }
 
+  private static int storedResults(Session s) {
+    int n = 0;
+    for (Result r : s.results) {
+      if (r != null) {
+        n++;
+      }
+    }
+    return n;
+  }
+
   /**
-   * Writes the state as a stream: the clock, the keys in order, the sessions, then the deadlines of
-   * keys with a TTL as key and time. Records are buffered and flushed every 64 KiB, so the
-   * serialized state is never held in memory at once. The deadlines come last so that a snapshot
-   * written before TTLs, which ends after the sessions, still restores.
+   * Writes the state as a stream: the clock, the keys in order, the sessions, the deadlines of keys
+   * with a TTL as key and time, then the stored results of the sessions. Records are buffered and
+   * flushed every 64 KiB, so the serialized state is never held in memory at once.
+   *
+   * <p>Each session record is its id, a sequence number, its last activity and an optional result,
+   * the layout from before sessions had windows, when it meant the last request applied and its
+   * result. It is now written with the floor and no result, which that layout read the same way,
+   * and the results follow in their own section. Each section after the sessions is new, so a
+   * snapshot written before it, which ends earlier, still restores.
    */
   @Override
   public void snapshot(OutputStream out) throws IOException {
@@ -484,11 +558,7 @@ public final class KvMachine implements StateMachine {
     w.writeInt(sessions.size());
     for (Map.Entry<Long, Session> e : sessions.entrySet()) {
       Session s = e.getValue();
-      w.writeLong(e.getKey()).writeLong(s.lastSeq).writeLong(s.lastActive);
-      w.writeBoolean(s.lastResult != null);
-      if (s.lastResult != null) {
-        s.lastResult.writeTo(w);
-      }
+      w.writeLong(e.getKey()).writeLong(s.floor).writeLong(s.lastActive).writeBoolean(false);
       if (w.size() >= FLUSH) {
         w.drainTo(out);
       }
@@ -496,6 +566,31 @@ public final class KvMachine implements StateMachine {
     w.writeInt(deadlines.size());
     for (Deadline d : deadlines) {
       w.writeString(d.key()).writeLong(d.at());
+      if (w.size() >= FLUSH) {
+        w.drainTo(out);
+      }
+    }
+    int withResults = 0;
+    for (Session s : sessions.values()) {
+      if (storedResults(s) > 0) {
+        withResults++;
+      }
+    }
+    w.writeInt(withResults);
+    for (Map.Entry<Long, Session> e : sessions.entrySet()) {
+      Session s = e.getValue();
+      int n = storedResults(s);
+      if (n == 0) {
+        continue;
+      }
+      w.writeLong(e.getKey()).writeInt(n);
+      for (long seq = s.floor + 1; seq <= s.floor + s.results.length; seq++) {
+        Result r = s.results[s.slot(seq)];
+        if (r != null) {
+          w.writeLong(seq);
+          r.writeTo(w);
+        }
+      }
       if (w.size() >= FLUSH) {
         w.drainTo(out);
       }
@@ -525,8 +620,17 @@ public final class KvMachine implements StateMachine {
       long id = r.readNonNegativeLong();
       long seq = r.readNonNegativeLong();
       long active = r.readNonNegativeLong();
-      Result last = r.readBoolean() ? Result.readFrom(r) : null;
-      newSessions.put(id, new Session(seq, active, last));
+      if (r.readBoolean()) {
+        // Written before windows: seq is the last request applied and this its result.
+        if (seq == 0) {
+          throw new CodecException("a result for request 0");
+        }
+        Session s = new Session(seq - 1, active);
+        s.store(seq, Result.readFrom(r));
+        newSessions.put(id, s);
+      } else {
+        newSessions.put(id, new Session(seq, active));
+      }
     }
     TreeSet<Deadline> newDeadlines = new TreeSet<>(DEADLINE_ORDER);
     if (!r.atEnd()) {
@@ -540,6 +644,26 @@ public final class KvMachine implements StateMachine {
         }
         newData.put(key, new Expiring(v.bytes(), v.version(), at));
         newDeadlines.add(new Deadline(at, key));
+      }
+    }
+    if (!r.atEnd()) {
+      int k = r.readCount(newSessions.size());
+      for (int i = 0; i < k; i++) {
+        Session s = newSessions.get(r.readNonNegativeLong());
+        if (s == null || storedResults(s) > 0) {
+          throw new CodecException("results for a missing or repeated session");
+        }
+        int count = r.readCount(WINDOW);
+        if (count == 0) {
+          throw new CodecException("an empty list of results");
+        }
+        for (int j = 0; j < count; j++) {
+          long seq = r.readNonNegativeLong();
+          if (seq <= s.floor || seq > s.floor + WINDOW || s.result(seq) != null) {
+            throw new CodecException("a result outside the window or repeated");
+          }
+          s.store(seq, Result.readFrom(r));
+        }
       }
     }
     r.expectEnd();

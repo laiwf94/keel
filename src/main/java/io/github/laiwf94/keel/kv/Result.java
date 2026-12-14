@@ -23,7 +23,10 @@ public record Result(Status status, long version) {
     CONFLICT(1),
     /** The client session does not exist or has expired; nothing changed. */
     SESSION_EXPIRED(2),
-    /** The request is older than one the session already completed; nothing changed. */
+    /**
+     * The client has acknowledged the answer to this request, or the session's window has moved
+     * past it; nothing changed.
+     */
     STALE(3),
     /** The command bytes did not decode; nothing changed. */
     INVALID(4),

@@ -24,6 +24,13 @@ import java.util.Set;
  * <p>{@code TXN} is a transaction on several keys: a list of {@link Compare} clauses on the keys'
  * versions and values, and a list of {@link Mutation}s, puts and deletes, that apply together, all
  * at the entry's index, if every clause holds, and not at all otherwise.
+ *
+ * <p>A request in a session carries, besides its sequence number, {@link #acked()}: the highest
+ * number below which the client has the answer to every request. The state machine forgets the
+ * results it kept for those, so a client can have several requests in flight. The field is written
+ * after everything else, and only when it is not {@code seq - 1}, which is what a request without
+ * it means, so commands from clients with one request in flight and logs written before the field
+ * still decode to the same thing.
  */
 public final class Command {
   public enum Op {
@@ -316,6 +323,7 @@ public final class Command {
   // For TXN the clauses and the writes; empty for every other op.
   private final List<Compare> compares;
   private final List<Mutation> mutations;
+  private final long acked;
 
   private Command(
       Op op,
@@ -326,7 +334,18 @@ public final class Command {
       byte[] value,
       long expectedVersion,
       long extra) {
-    this(op, timestamp, clientId, seq, key, value, expectedVersion, extra, List.of(), List.of());
+    this(
+        op,
+        timestamp,
+        clientId,
+        seq,
+        key,
+        value,
+        expectedVersion,
+        extra,
+        List.of(),
+        List.of(),
+        clientId > 0 ? seq - 1 : 0);
   }
 
   private Command(
@@ -339,12 +358,16 @@ public final class Command {
       long expectedVersion,
       long extra,
       List<Compare> compares,
-      List<Mutation> mutations) {
+      List<Mutation> mutations,
+      long acked) {
     if (timestamp < 0 || clientId < 0 || seq < 0 || expectedVersion < ANY_VERSION) {
       throw new IllegalArgumentException("negative field");
     }
     if (clientId > 0 && seq == 0) {
       throw new IllegalArgumentException("a session request needs a sequence number");
+    }
+    if (clientId > 0 ? acked < 0 || acked >= seq : acked != 0) {
+      throw new IllegalArgumentException("acked must be below the sequence number");
     }
     if (op == Op.PUT_TTL && (extra < 1 || extra > MAX_TTL_MS)) {
       throw new IllegalArgumentException("ttl must be 1 to " + MAX_TTL_MS + " ms");
@@ -371,6 +394,7 @@ public final class Command {
     this.extra = extra;
     this.compares = compares;
     this.mutations = mutations;
+    this.acked = acked;
   }
 
   private static void validateTxn(List<Compare> compares, List<Mutation> mutations) {
@@ -468,7 +492,31 @@ public final class Command {
         ANY_VERSION,
         0,
         List.copyOf(compares),
-        List.copyOf(mutations));
+        List.copyOf(mutations),
+        clientId > 0 ? seq - 1 : 0);
+  }
+
+  /**
+   * This request, saying that the client has the answer to every request of its session numbered
+   * {@code acked} or lower. It must be below the sequence number; without it a request means {@code
+   * seq - 1}.
+   */
+  public Command withAcked(long acked) {
+    if (clientId == 0) {
+      throw new IllegalArgumentException("only a session request acknowledges answers");
+    }
+    return new Command(
+        op,
+        timestamp,
+        clientId,
+        seq,
+        key,
+        value,
+        expectedVersion,
+        extra,
+        compares,
+        mutations,
+        acked);
   }
 
   public Op op() {
@@ -485,6 +533,14 @@ public final class Command {
 
   public long seq() {
     return seq;
+  }
+
+  /**
+   * The highest sequence number at and below which the client has the answer to every request of
+   * its session: {@code seq - 1} unless set with {@link #withAcked}, and 0 outside a session.
+   */
+  public long acked() {
+    return acked;
   }
 
   public String key() {
@@ -535,6 +591,9 @@ public final class Command {
       if (op == Op.PUT || op == Op.PUT_TTL) {
         w.writeBytes(value);
       }
+    }
+    if (clientId > 0 && acked != seq - 1) {
+      w.writeLong(acked);
     }
     return w.toByteArray();
   }
@@ -620,6 +679,13 @@ public final class Command {
               }
               default -> delete(ts, client, seq, key, expected);
             };
+      }
+      if (r.remaining() > 0 && c.clientId() > 0) {
+        long acked = r.readLong();
+        if (acked == c.seq() - 1) {
+          throw new CodecException("acked written though it is the default");
+        }
+        c = c.withAcked(acked);
       }
     } catch (IllegalArgumentException e) {
       throw new CodecException(e.getMessage());
