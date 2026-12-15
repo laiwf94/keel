@@ -57,7 +57,7 @@ import java.util.regex.Pattern;
  * DELETE /v1/kv/{key}        If-Match: "version"
  * POST   /v1/txn             JSON body of compares, puts and deletes, applied all or none
  * GET    /v1/watch?key=|prefix=[&amp;from=]   streams changes as JSON lines from version {@code from}
- * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq headers
+ * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq [/ Keel-Acked] headers
  * GET    /v1/status
  * GET    /v1/members         POST /v1/members?id=&amp;peer=&amp;client=   DELETE /v1/members/{id}
  * POST   /v1/leader[?to=id]  hands leadership to {@code id}, or to the most caught-up voter
@@ -882,9 +882,10 @@ public final class HttpApi implements AutoCloseable {
     Session s = session(ex);
     long expected = expectedVersion(ex, true);
     Command c =
-        ttlMs == 0
-            ? Command.put(now(), s.client(), s.seq(), key, value, expected)
-            : Command.putWithTtl(now(), s.client(), s.seq(), key, value, expected, ttlMs);
+        s.acknowledging(
+            ttlMs == 0
+                ? Command.put(now(), s.client(), s.seq(), key, value, expected)
+                : Command.putWithTtl(now(), s.client(), s.seq(), key, value, expected, ttlMs));
     return writeOutcome(ex, await(loop.propose(c.encode())), "version");
   }
 
@@ -913,7 +914,7 @@ public final class HttpApi implements AutoCloseable {
   private Response delete(HttpExchange ex, String key) throws BadRequest {
     Session s = session(ex);
     long expected = expectedVersion(ex, false);
-    Command c = Command.delete(now(), s.client(), s.seq(), key, expected);
+    Command c = s.acknowledging(Command.delete(now(), s.client(), s.seq(), key, expected));
     return writeOutcome(ex, await(loop.propose(c.encode())), "deleted_version");
   }
 
@@ -977,7 +978,7 @@ public final class HttpApi implements AutoCloseable {
     }
     Command c;
     try {
-      c = Command.txn(now(), s.client(), s.seq(), compares, mutations);
+      c = s.acknowledging(Command.txn(now(), s.client(), s.seq(), compares, mutations));
     } catch (IllegalArgumentException e) {
       throw new BadRequest(400, e.getMessage());
     }
@@ -1107,20 +1108,41 @@ public final class HttpApi implements AutoCloseable {
     return opts.clock().millis();
   }
 
-  private record Session(long client, long seq) {}
+  /**
+   * The session headers of a write. {@code acked} is the {@code Keel-Acked} header, the number up
+   * to which the client has the answer to every request of its session, or -1 without it, which
+   * means {@code seq - 1}: one request in flight at a time.
+   */
+  private record Session(long client, long seq, long acked) {
+    /** {@code c} saying what the client has acknowledged, when the request says it. */
+    Command acknowledging(Command c) {
+      return acked < 0 ? c : c.withAcked(acked);
+    }
+  }
 
   private static Session session(HttpExchange ex) throws BadRequest {
     String client = ex.getRequestHeaders().getFirst("Keel-Client");
     String seq = ex.getRequestHeaders().getFirst("Keel-Seq");
+    String acked = ex.getRequestHeaders().getFirst("Keel-Acked");
     if (client == null && seq == null) {
-      return new Session(0, 0);
+      if (acked != null) {
+        throw new BadRequest(400, "Keel-Acked needs Keel-Client and Keel-Seq");
+      }
+      return new Session(0, 0, -1);
     }
     if (client == null || seq == null) {
       throw new BadRequest(400, "Keel-Client and Keel-Seq go together");
     }
     long c = positive(client, "Keel-Client");
     long s = positive(seq, "Keel-Seq");
-    return new Session(c, s);
+    if (acked == null) {
+      return new Session(c, s, -1);
+    }
+    long a = acked.trim().equals("0") ? 0 : positive(acked, "Keel-Acked");
+    if (a >= s) {
+      throw new BadRequest(400, "Keel-Acked must be below Keel-Seq");
+    }
+    return new Session(c, s, a);
   }
 
   private static long positive(String s, String name) throws BadRequest {

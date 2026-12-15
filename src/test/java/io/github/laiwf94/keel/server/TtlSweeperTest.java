@@ -96,7 +96,7 @@ class TtlSweeperTest {
                 }
               },
               1_000_000,
-              new NodeLoop.Settings(5, 10_000, 256),
+              new NodeLoop.Settings(5, 10_000, 256, 1_000),
               log(m.id()),
               new Metrics(),
               () -> {});

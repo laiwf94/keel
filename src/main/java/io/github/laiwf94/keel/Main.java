@@ -319,13 +319,22 @@ public final class Main {
         a.get("client-token"),
         a.get("admin-token"),
         raft,
-        new NodeLoop.Settings(tickMs, 100_000, 4096),
+        loopSettings(
+            tickMs, a.integer("max-pending-writes", NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES)),
         a.integer("snapshot-every", 10_000),
         a.duration("request-timeout", "5s"),
         a.duration("session-timeout", "10m").toMillis(),
         a.integer("max-sessions", 100_000),
         level,
         KeelServer.Watches.DEFAULTS);
+  }
+
+  private static NodeLoop.Settings loopSettings(int tickMs, int maxPendingWrites)
+      throws UsageException {
+    if (maxPendingWrites < 1) {
+      throw new UsageException("--max-pending-writes must be positive");
+    }
+    return new NodeLoop.Settings(tickMs, 100_000, 4096, maxPendingWrites);
   }
 
   /** {@code --tls-cert}, {@code --tls-key} and {@code --tls-ca}: all three, or none. */

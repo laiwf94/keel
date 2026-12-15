@@ -45,6 +45,7 @@ class NodeLoopTest {
   final ByteArrayOutputStream logs = new ByteArrayOutputStream();
   final Map<String, NodeLoop> byId = new ConcurrentHashMap<>();
   final Set<String> cut = ConcurrentHashMap.newKeySet();
+  int maxPendingWrites = 1_000;
 
   @AfterEach
   void stop() {
@@ -80,7 +81,7 @@ class NodeLoopTest {
               }
             },
             1_000,
-            new NodeLoop.Settings(5, 1_000, 64),
+            new NodeLoop.Settings(5, 1_000, 64, maxPendingWrites),
             log,
             new Metrics(),
             onFatal);
@@ -138,6 +139,56 @@ class NodeLoopTest {
     assertTrue(leader.isRunning());
     assertTrue(leader.execute(() -> {}));
     assertEquals(leader.status().id(), leader.member(leader.status().id()).orElseThrow().id());
+  }
+
+  /**
+   * Beyond the limit a write is refused at once, without reaching the log, and the writes already
+   * waiting are not disturbed. Answers lower the count, and so does a write the loop never took.
+   */
+  @Test
+  void writesBeyondThePendingLimitAreRefusedAtOnce() throws Exception {
+    maxPendingWrites = 4;
+    StallingStorage disk = new StallingStorage();
+    NodeLoop n = loop("n1", config(1), disk, () -> {});
+    await(() -> n.status().role() == RaftNode.Role.LEADER);
+    disk.stallMs = 1_500;
+    List<java.util.concurrent.CompletableFuture<Outcome>> admitted = new ArrayList<>();
+    admitted.add(n.propose(put("k0", "v")));
+    assertTrue(disk.stalled.await(5, TimeUnit.SECONDS));
+    for (int i = 1; i < 4; i++) {
+      admitted.add(n.propose(put("k" + i, "v")));
+    }
+    assertEquals(4, n.pendingWrites());
+    long lastIndex = n.status().lastIndex();
+    var refused = n.propose(put("over", "v"));
+    assertTrue(refused.isDone(), "refused without waiting for the loop");
+    Outcome.Rejected r = assertInstanceOf(Outcome.Rejected.class, refused.get());
+    assertTrue(r.reason().startsWith(NodeLoop.OVERLOADED), r.reason());
+    assertTrue(r.reason().contains("4 writes"), r.reason());
+    assertEquals(4, n.pendingWrites());
+    for (var f : admitted) {
+      assertInstanceOf(Outcome.Applied.class, f.get(10, TimeUnit.SECONDS));
+    }
+    assertEquals(0, n.pendingWrites());
+    assertEquals(lastIndex + 4, n.status().lastIndex(), "the refused write never reached the log");
+    assertFalse(((KvMachine) n.machine()).get("over").isPresent());
+    assertInstanceOf(Outcome.Applied.class, n.propose(put("after", "v")).get(10, TimeUnit.SECONDS));
+    n.close();
+    Outcome.Rejected stopped =
+        assertInstanceOf(Outcome.Rejected.class, n.propose(put("x", "v")).get());
+    assertTrue(stopped.reason().startsWith(NodeLoop.OVERLOADED), stopped.reason());
+    assertEquals(0, n.pendingWrites(), "a write the loop never took is not counted");
+  }
+
+  @Test
+  void settingsMustBePositive() {
+    assertEquals(
+        NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES,
+        NodeLoop.Settings.DEFAULTS.maxPendingWrites());
+    assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(0, 1, 1, 1));
+    assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 0, 1, 1));
+    assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 1, 0, 1));
+    assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 1, 1, 0));
   }
 
   @Test

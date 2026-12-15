@@ -10,6 +10,7 @@ import io.github.laiwf94.keel.net.TestPki;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
+import io.github.laiwf94.keel.server.NodeLoop;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -373,6 +374,13 @@ class MainTest {
     assertEquals(2, c.initial().voterIds().size());
     assertEquals(8080, c.httpBind().getPort());
     assertEquals(Duration.ofSeconds(5), c.requestTimeout());
+    assertEquals(NodeLoop.Settings.DEFAULTS, c.loop());
+    assertEquals(
+        64,
+        Main.serverConfig(
+                new Main.Args(new String[] {"server", "--max-pending-writes", "64"}, 1, env))
+            .loop()
+            .maxPendingWrites());
 
     Path secretFile = tmp.resolve("secret");
     Files.writeString(secretFile, "from a file, long enough\n");
@@ -491,6 +499,7 @@ class MainTest {
           {"--next-secret", "sixteen bytes at least"},
           {"--election-ticks", "1"},
           {"--tick-ms", "0"},
+          {"--max-pending-writes", "0"},
           {"--log-level", "loud"},
           {"--peer-bind", "x"},
           {"--tls-cert", "n1.crt"},

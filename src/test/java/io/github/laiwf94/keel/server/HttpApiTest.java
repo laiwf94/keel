@@ -13,6 +13,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterAll;
@@ -252,6 +253,70 @@ class HttpApiTest {
     assertEquals(400, put("counter", "1", "Keel-Client", client).statusCode());
     assertEquals(400, put("counter", "1", "Keel-Client", "x", "Keel-Seq", "1").statusCode());
     assertEquals(400, put("counter", "1", "Keel-Client", "0", "Keel-Seq", "1").statusCode());
+  }
+
+  /**
+   * With Keel-Acked a session has several writes in flight: they apply in the order they arrive,
+   * each retry gets its own first result, and only what the client acknowledged becomes stale.
+   */
+  @Test
+  void aSessionWindowKeepsTheResultOfEveryWriteInFlight() throws Exception {
+    HttpResponse<String> s =
+        send(req(leader, "/v1/sessions").POST(HttpRequest.BodyPublishers.noBody()).build());
+    String client = Long.toString(number(s.body(), "client_id"));
+    HttpResponse<String> two =
+        put("w2", "b", "Keel-Client", client, "Keel-Seq", "2", "Keel-Acked", "0");
+    HttpResponse<String> one =
+        put("w1", "a", "Keel-Client", client, "Keel-Seq", "1", "Keel-Acked", "0");
+    assertEquals(200, two.statusCode(), two.body());
+    assertEquals(200, one.statusCode(), "the earlier number still applies: " + one.body());
+    assertTrue(number(one.body(), "version") > number(two.body(), "version"));
+    put("w1", "other");
+    put("w2", "other");
+    List<HttpResponse<String>> firsts = List.of(one, two);
+    for (int i = 0; i < firsts.size(); i++) {
+      HttpResponse<String> first = firsts.get(i);
+      String seq = Integer.toString(i + 1);
+      HttpResponse<String> retry =
+          put("w" + seq, "x", "Keel-Client", client, "Keel-Seq", seq, "Keel-Acked", "0");
+      assertEquals(200, retry.statusCode());
+      assertEquals(number(first.body(), "version"), number(retry.body(), "version"));
+    }
+    assertEquals("other", get(leader, "w1").body(), "no retry applied again");
+    HttpResponse<String> del =
+        send(
+            req(leader, "/v1/kv/w1")
+                .DELETE()
+                .header("Keel-Client", client)
+                .header("Keel-Seq", "4")
+                .header("Keel-Acked", "2")
+                .build());
+    assertEquals(200, del.statusCode(), del.body());
+    HttpResponse<String> t =
+        txn(
+            leader,
+            "{\"puts\":[{\"key\":\"w3\",\"value\":\"YQ==\"}]}",
+            "Keel-Client",
+            client,
+            "Keel-Seq",
+            "3",
+            "Keel-Acked",
+            "2");
+    assertEquals(200, t.statusCode(), "3 is still in the window above the floor of 2");
+    assertEquals(
+        409,
+        put("w2", "x", "Keel-Client", client, "Keel-Seq", "2", "Keel-Acked", "0").statusCode(),
+        "an acknowledged number is stale");
+    for (String[] bad :
+        new String[][] {
+          {"Keel-Client", client, "Keel-Seq", "5", "Keel-Acked", "5"},
+          {"Keel-Client", client, "Keel-Seq", "5", "Keel-Acked", "-1"},
+          {"Keel-Client", client, "Keel-Seq", "5", "Keel-Acked", "x"},
+          {"Keel-Acked", "0"},
+        }) {
+      assertEquals(400, put("w9", "x", bad).statusCode(), String.join(" ", bad));
+    }
+    assertEquals(404, get(leader, "w9").statusCode());
   }
 
   @Test

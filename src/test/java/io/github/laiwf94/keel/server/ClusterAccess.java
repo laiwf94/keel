@@ -25,6 +25,12 @@ public final class ClusterAccess implements AutoCloseable {
     return this;
   }
 
+  /** Writes each node started from now on lets wait for an answer before it answers 503. */
+  public ClusterAccess maxPendingWrites(int max) {
+    cluster.maxPendingWrites = max;
+    return this;
+  }
+
   public ClusterAccess startAll() throws IOException {
     cluster.startAll();
     return this;

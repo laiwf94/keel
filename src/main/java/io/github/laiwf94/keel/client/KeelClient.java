@@ -12,7 +12,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -23,8 +30,15 @@ import javax.net.ssl.SSLParameters;
  * A client for one keel cluster. It finds the leader by following redirects, retries on leader
  * changes and timeouts, and keeps a session so that a retried write applies at most once.
  *
- * <p>Requests on one client are serialized: a session allows one outstanding request, which is what
- * makes "same sequence number, same result" sufficient. Use one client per thread.
+ * <p>A client is safe to share between threads, and calls from different threads run at the same
+ * time. Up to {@link #WINDOW} writes of its session are in flight at once: each takes the next
+ * sequence number, and each tells the cluster, in {@code Keel-Acked}, the number up to which the
+ * client has every answer, so the cluster keeps the result of every request still in flight and a
+ * retry of any of them returns its own first result. A further write waits until it fits in the
+ * window, which runs from the oldest write still in flight, so one slow write holds back the rest
+ * rather than being forgotten. Writes in flight together may apply in any order; a thread that
+ * needs one write to follow another waits for the first answer. {@link #putAsync} and {@link
+ * #deleteAsync} start a write on a virtual thread, so one caller can keep many in flight.
  */
 public final class KeelClient implements AutoCloseable {
   /**
@@ -91,15 +105,28 @@ public final class KeelClient implements AutoCloseable {
     }
   }
 
+  /**
+   * Writes of one session in flight at once: the window the cluster keeps results for. A write
+   * numbered more than this above the client's acknowledged floor would make the cluster forget the
+   * oldest one in flight.
+   */
+  public static final int WINDOW = 64;
+
   private static final Pattern NUMBER_FIELD = Pattern.compile("\"(\\w+)\":(-?\\d+)");
 
   private final Options opts;
   private final HttpClient http;
-  private final ReentrantLock lock = new ReentrantLock();
+  // Guards current and next, the node requests go to.
+  private final Object route = new Object();
   private URI current;
   private int next;
+  // Guards the session: its id, the last number given out and the numbers still in flight.
+  private final ReentrantLock session = new ReentrantLock();
+  private final Condition windowMoved = session.newCondition();
+  private final TreeSet<Long> inFlight = new TreeSet<>();
   private long clientId;
   private long seq;
+  private final ExecutorService async = Executors.newVirtualThreadPerTaskExecutor();
 
   public KeelClient(Options opts) {
     this.opts = opts;
@@ -117,22 +144,74 @@ public final class KeelClient implements AutoCloseable {
 
   /** The node the client is talking to now; after a write this is usually the leader. */
   public URI current() {
-    lock.lock();
-    try {
+    synchronized (route) {
       return current;
-    } finally {
-      lock.unlock();
     }
   }
 
-  /** Runs one call while holding the lock, so calls on this client never overlap. */
-  private <T> T locked(Call<T> c) throws KeelException, InterruptedException {
-    lock.lockInterruptibly();
-    try {
-      return c.run();
-    } finally {
-      lock.unlock();
+  private void moveTo(URI to) {
+    synchronized (route) {
+      current = to;
     }
+  }
+
+  /**
+   * Moves to the next endpoint, unless another call already moved away from {@code from}, so that
+   * calls failing together on one node skip it once rather than once each.
+   */
+  private void rotate(URI from) {
+    synchronized (route) {
+      if (current.equals(from)) {
+        next = (next + 1) % opts.endpoints().size();
+        current = opts.endpoints().get(next);
+      }
+    }
+  }
+
+  /**
+   * Registers a session; later writes from this client are applied at most once. It waits for the
+   * writes of the previous session still in flight to finish first.
+   */
+  public long openSession() throws KeelException, InterruptedException {
+    session.lockInterruptibly();
+    try {
+      while (!inFlight.isEmpty()) {
+        windowMoved.await();
+      }
+      HttpResponse<byte[]> r = call("POST", "/v1/sessions", null, List.of(), 0);
+      clientId = field(r, "client_id");
+      seq = 0;
+      return clientId;
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /** Writes in flight on this client's session now. */
+  public int inFlight() {
+    session.lock();
+    try {
+      return inFlight.size();
+    } finally {
+      session.unlock();
+    }
+  }
+
+  public long put(String key, byte[] value) throws KeelException, InterruptedException {
+    return write("PUT", key, "", value, List.of(), "version");
+  }
+
+  /**
+   * Starts {@link #put(String, byte[])} on a virtual thread. The future fails with a {@link
+   * java.util.concurrent.CompletionException} around the {@link KeelException} the call threw.
+   */
+  public CompletableFuture<Long> putAsync(String key, byte[] value) {
+    return async(() -> put(key, value));
+  }
+
+  /** Starts {@link #delete(String)} on a virtual thread, as {@link #putAsync} does. */
+  public CompletableFuture<Long> deleteAsync(String key) {
+    return async(() -> delete(key));
   }
 
   @FunctionalInterface
@@ -140,19 +219,24 @@ public final class KeelClient implements AutoCloseable {
     T run() throws KeelException, InterruptedException;
   }
 
-  /** Registers a session; later writes from this client are applied at most once. */
-  public long openSession() throws KeelException, InterruptedException {
-    return locked(
-        () -> {
-          HttpResponse<byte[]> r = call("POST", "/v1/sessions", null, List.of(), 0);
-          clientId = field(r, "client_id");
-          seq = 0;
-          return clientId;
-        });
-  }
-
-  public long put(String key, byte[] value) throws KeelException, InterruptedException {
-    return locked(() -> write("PUT", key, "", value, List.of(), "version"));
+  private <T> CompletableFuture<T> async(Call<T> c) {
+    CompletableFuture<T> f = new CompletableFuture<>();
+    try {
+      async.execute(
+          () -> {
+            try {
+              f.complete(c.run());
+            } catch (KeelException | RuntimeException e) {
+              f.completeExceptionally(e);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              f.completeExceptionally(e);
+            }
+          });
+    } catch (RejectedExecutionException e) {
+      f.completeExceptionally(new IllegalStateException("the client is closed", e));
+    }
+    return f;
   }
 
   /**
@@ -162,14 +246,13 @@ public final class KeelClient implements AutoCloseable {
    */
   public long put(String key, byte[] value, Duration ttl)
       throws KeelException, InterruptedException {
-    String q = ttlQuery(ttl);
-    return locked(() -> write("PUT", key, q, value, List.of(), "version"));
+    return write("PUT", key, ttlQuery(ttl), value, List.of(), "version");
   }
 
   /** Writes only if the key's version is {@code expected} (0 means "only if absent"). */
   public long putIf(String key, byte[] value, long expected)
       throws KeelException, InterruptedException {
-    return locked(() -> write("PUT", key, "", value, ifVersion(expected), "version"));
+    return write("PUT", key, "", value, ifVersion(expected), "version");
   }
 
   /**
@@ -177,8 +260,7 @@ public final class KeelClient implements AutoCloseable {
    */
   public long putIf(String key, byte[] value, long expected, Duration ttl)
       throws KeelException, InterruptedException {
-    String q = ttlQuery(ttl);
-    return locked(() -> write("PUT", key, q, value, ifVersion(expected), "version"));
+    return write("PUT", key, ttlQuery(ttl), value, ifVersion(expected), "version");
   }
 
   private static List<String> ifVersion(long expected) {
@@ -211,7 +293,7 @@ public final class KeelClient implements AutoCloseable {
     }
     q.append("&consistency=").append(encode(scan.consistency()));
     pageToken.ifPresent(t -> q.append("&page_token=").append(encode(t)));
-    HttpResponse<byte[]> r = locked(() -> call("GET", q.toString(), null, List.of(), 0));
+    HttpResponse<byte[]> r = call("GET", q.toString(), null, List.of(), 0);
     long applied = Long.parseLong(r.headers().firstValue("Keel-Applied-Index").orElse("0"));
     return Page.parse(r.body(), applied);
   }
@@ -234,9 +316,13 @@ public final class KeelClient implements AutoCloseable {
    */
   public TxnResult txn(Txn txn) throws KeelException, InterruptedException {
     byte[] body = txn.json();
-    HttpResponse<byte[]> r =
-        locked(() -> call("POST", "/v1/txn", body, sessionHeaders(List.of()), 412));
-    return TxnResult.parse(r.statusCode(), r.body());
+    long n = begin();
+    try {
+      HttpResponse<byte[]> r = call("POST", "/v1/txn", body, sessionHeaders(n, List.of()), 412);
+      return TxnResult.parse(r.statusCode(), r.body());
+    } finally {
+      end(n);
+    }
   }
 
   /**
@@ -268,20 +354,13 @@ public final class KeelClient implements AutoCloseable {
 
   /** Deletes a key; returns the version removed, or 0 if it was absent. */
   public long delete(String key) throws KeelException, InterruptedException {
-    return locked(() -> write("DELETE", key, "", null, List.of(), "deleted_version"));
+    return write("DELETE", key, "", null, List.of(), "deleted_version");
   }
 
   public Optional<Versioned> get(String key, String consistency)
       throws KeelException, InterruptedException {
     HttpResponse<byte[]> r =
-        locked(
-            () ->
-                call(
-                    "GET",
-                    "/v1/kv/" + encode(key) + "?consistency=" + consistency,
-                    null,
-                    List.of(),
-                    404));
+        call("GET", "/v1/kv/" + encode(key) + "?consistency=" + consistency, null, List.of(), 404);
     if (r.statusCode() == 404) {
       return Optional.empty();
     }
@@ -291,7 +370,7 @@ public final class KeelClient implements AutoCloseable {
 
   /** The raw JSON of {@code GET /v1/status} from the current node. */
   public String status() throws KeelException, InterruptedException {
-    return text(locked(() -> call("GET", "/v1/status", null, List.of(), 0)));
+    return text(call("GET", "/v1/status", null, List.of(), 0));
   }
 
   private static String text(HttpResponse<byte[]> r) {
@@ -302,30 +381,88 @@ public final class KeelClient implements AutoCloseable {
   public String addMember(String id, String peer, String client)
       throws KeelException, InterruptedException {
     String q = "?id=" + encode(id) + "&peer=" + encode(peer) + "&client=" + encode(client);
-    return text(locked(() -> call("POST", "/v1/members" + q, null, List.of(), 0)));
+    return text(call("POST", "/v1/members" + q, null, List.of(), 0));
   }
 
   /** Removes a server; needs the admin token. Returns the new member list as JSON. */
   public String removeMember(String id) throws KeelException, InterruptedException {
-    return text(locked(() -> call("DELETE", "/v1/members/" + encode(id), null, List.of(), 0)));
+    return text(call("DELETE", "/v1/members/" + encode(id), null, List.of(), 0));
   }
 
   private long write(
       String method, String key, String query, byte[] body, List<String> headers, String field)
       throws KeelException, InterruptedException {
-    List<String> h = sessionHeaders(headers);
-    HttpResponse<byte[]> r = call(method, "/v1/kv/" + encode(key) + query, body, h, 0);
-    return field(r, field);
+    long n = begin();
+    try {
+      List<String> h = sessionHeaders(n, headers);
+      HttpResponse<byte[]> r = call(method, "/v1/kv/" + encode(key) + query, body, h, 0);
+      return field(r, field);
+    } finally {
+      end(n);
+    }
   }
 
-  /** Session headers for the next write, numbered once so that its retries share the number. */
-  private List<String> sessionHeaders(List<String> headers) {
+  /**
+   * Takes the next sequence number of the session, waiting until it is within {@link #WINDOW} of
+   * the oldest write in flight. Returns 0, and waits for nothing, without a session.
+   */
+  private long begin() throws InterruptedException {
+    session.lockInterruptibly();
+    try {
+      if (clientId == 0) {
+        return 0;
+      }
+      while (!inFlight.isEmpty() && seq + 1 - inFlight.first() >= WINDOW) {
+        windowMoved.await();
+      }
+      long n = ++seq;
+      inFlight.add(n);
+      return n;
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /** Marks write {@code n} answered, one way or the other, which may move the window. */
+  private void end(long n) {
+    if (n == 0) {
+      return;
+    }
+    session.lock();
+    try {
+      inFlight.remove(n);
+      windowMoved.signalAll();
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /**
+   * Session headers for write {@code n}, fixed once so that its retries share them. {@code
+   * Keel-Acked} goes out only when other writes are in flight below {@code n}; without it the
+   * cluster takes the client to have every answer below {@code n}.
+   */
+  private List<String> sessionHeaders(long n, List<String> headers) {
     List<String> h = new ArrayList<>(headers);
-    if (clientId != 0) {
-      h.add("Keel-Client");
-      h.add(Long.toString(clientId));
-      h.add("Keel-Seq");
-      h.add(Long.toString(++seq));
+    if (n == 0) {
+      return h;
+    }
+    long acked;
+    long id;
+    session.lock();
+    try {
+      acked = inFlight.first() - 1;
+      id = clientId;
+    } finally {
+      session.unlock();
+    }
+    h.add("Keel-Client");
+    h.add(Long.toString(id));
+    h.add("Keel-Seq");
+    h.add(Long.toString(n));
+    if (acked != n - 1) {
+      h.add("Keel-Acked");
+      h.add(Long.toString(acked));
     }
     return h;
   }
@@ -357,8 +494,9 @@ public final class KeelClient implements AutoCloseable {
     int lastStatus = 0;
     boolean unknown = false;
     while (System.nanoTime() < deadline) {
+      URI at = current();
       HttpRequest.Builder b =
-          HttpRequest.newBuilder(current.resolve(path))
+          HttpRequest.newBuilder(at.resolve(path))
               .timeout(opts.requestTimeout())
               .method(
                   method,
@@ -373,15 +511,15 @@ public final class KeelClient implements AutoCloseable {
       try {
         r = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
       } catch (HttpTimeoutException e) {
-        lastError = "timed out talking to " + current;
+        lastError = "timed out talking to " + at;
         unknown |= !"GET".equals(method);
-        rotate();
+        rotate(at);
         continue;
       } catch (IOException e) {
-        lastError = "cannot reach " + current + ": " + e.getMessage();
+        lastError = "cannot reach " + at + ": " + e.getMessage();
         // The request may have reached the server before the connection broke.
         unknown |= !"GET".equals(method);
-        rotate();
+        rotate(at);
         sleep(backoffMs);
         backoffMs = Math.min(backoffMs * 2, 500);
         continue;
@@ -395,14 +533,14 @@ public final class KeelClient implements AutoCloseable {
         Optional<String> loc = r.headers().firstValue("Location");
         if (loc.isPresent()) {
           URI l = URI.create(loc.get());
-          if (!current.getScheme().equals(l.getScheme())) {
+          if (!at.getScheme().equals(l.getScheme())) {
             // Following https to http would send the token and the data in the clear.
             throw new KeelException(
-                "refusing a redirect from " + current + " to " + loc.get() + ": scheme changed",
+                "refusing a redirect from " + at + " to " + loc.get() + ": scheme changed",
                 s,
                 unknown);
           }
-          current = URI.create(l.getScheme() + "://" + l.getRawAuthority());
+          moveTo(URI.create(l.getScheme() + "://" + l.getRawAuthority()));
           continue;
         }
       }
@@ -420,8 +558,17 @@ public final class KeelClient implements AutoCloseable {
       if (s == 503 || s == 504) {
         lastError = text.trim();
         unknown |= text.contains("unknown") || s == 504;
-        if (text.contains("no leader") || text.contains("overloaded")) {
-          rotate();
+        if (text.contains("overloaded")) {
+          // The node took nothing and asks for a pause. Other nodes would only send the write back
+          // to it, so the client stays and waits as long as it is asked to, or until its deadline.
+          long pauseMs = retryAfterMs(r);
+          long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+          sleep(Math.max(0, Math.min(Math.max(pauseMs, backoffMs), leftMs)));
+          backoffMs = Math.min(backoffMs * 2, 500);
+          continue;
+        }
+        if (text.contains("no leader")) {
+          rotate(at);
         }
         sleep(backoffMs);
         backoffMs = Math.min(backoffMs * 2, 500);
@@ -434,9 +581,18 @@ public final class KeelClient implements AutoCloseable {
     throw new KeelException("gave up: " + lastError, lastStatus, unknown);
   }
 
-  private void rotate() {
-    next = (next + 1) % opts.endpoints().size();
-    current = opts.endpoints().get(next);
+  /** The pause a response's {@code Retry-After} asks for, in whole seconds; 0 without one. */
+  static long retryAfterMs(HttpResponse<?> r) {
+    Optional<String> v = r.headers().firstValue("Retry-After");
+    if (v.isEmpty()) {
+      return 0;
+    }
+    try {
+      // An HTTP date is allowed too, but keel sends seconds; a date or garbage counts as none.
+      return TimeUnit.SECONDS.toMillis(Math.min(Math.max(Long.parseLong(v.get().trim()), 0), 60));
+    } catch (NumberFormatException e) {
+      return 0;
+    }
   }
 
   private static void sleep(long ms) throws InterruptedException {
@@ -445,6 +601,7 @@ public final class KeelClient implements AutoCloseable {
 
   @Override
   public void close() {
+    async.shutdownNow();
     http.close();
   }
 }

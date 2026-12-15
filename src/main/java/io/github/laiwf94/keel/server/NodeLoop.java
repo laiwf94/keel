@@ -23,6 +23,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -38,10 +39,31 @@ import java.util.function.Supplier;
  * an fsync, is the end of a clean stop and is only logged.
  */
 public final class NodeLoop implements AutoCloseable {
-  /** Loop settings: tick length, queue capacity and the most tasks run per round. */
-  public record Settings(int tickMs, int inboxCapacity, int maxBatch) {
-    public static final Settings DEFAULTS = new Settings(25, 100_000, 4096);
+  /**
+   * Loop settings.
+   *
+   * @param tickMs length of one tick
+   * @param inboxCapacity tasks the loop's queue holds
+   * @param maxBatch the most tasks run per round
+   * @param maxPendingWrites writes proposed on this node and not yet answered, beyond which a new
+   *     write is refused at once rather than queued
+   */
+  public record Settings(int tickMs, int inboxCapacity, int maxBatch, int maxPendingWrites) {
+    /** Writes waiting to commit, by default, before new ones are refused. */
+    public static final int DEFAULT_MAX_PENDING_WRITES = 8192;
+
+    public static final Settings DEFAULTS =
+        new Settings(25, 100_000, 4096, DEFAULT_MAX_PENDING_WRITES);
+
+    public Settings {
+      if (tickMs < 1 || inboxCapacity < 1 || maxBatch < 1 || maxPendingWrites < 1) {
+        throw new IllegalArgumentException("loop settings must be positive");
+      }
+    }
   }
+
+  /** The start of the reason given for a write refused because too many are waiting. */
+  public static final String OVERLOADED = "node is overloaded";
 
   private final String id;
   private final Replica replica;
@@ -53,6 +75,9 @@ public final class NodeLoop implements AutoCloseable {
   private final Metrics.Counter proposals;
   private final Metrics.Counter reads;
   private final Metrics.Counter overloaded;
+  private final Metrics.Counter shed;
+  // Writes proposed and not yet answered. Raised by callers, lowered on the loop thread.
+  private final AtomicInteger pendingWrites = new AtomicInteger();
   private final Metrics.Histogram proposalSeconds;
   private final Metrics.Histogram readSeconds;
   private final Thread thread;
@@ -98,6 +123,9 @@ public final class NodeLoop implements AutoCloseable {
     this.reads = metrics.counter("keel_reads_total", "Reads submitted on this node.");
     this.overloaded =
         metrics.counter("keel_overloaded_total", "Requests refused because the queue was full.");
+    this.shed =
+        metrics.counter(
+            "keel_writes_shed_total", "Writes refused because too many were waiting to commit.");
     this.proposalSeconds =
         metrics.histogram("keel_proposal_seconds", "Time from proposal to commit and apply.");
     this.readSeconds =
@@ -111,6 +139,10 @@ public final class NodeLoop implements AutoCloseable {
     metrics.gauge(
         "keel_raft_snapshot_index", "Index of the latest snapshot.", () -> status.snapshotIndex());
     metrics.gauge("keel_inbox_depth", "Tasks waiting for the event loop.", inbox::size);
+    metrics.gauge(
+        "keel_pending_writes",
+        "Writes proposed on this node and not yet answered.",
+        pendingWrites::get);
     publishStatus();
     this.thread = Thread.ofPlatform().name("keel-loop-" + id).unstarted(this::run);
   }
@@ -134,21 +166,50 @@ public final class NodeLoop implements AutoCloseable {
     }
   }
 
-  /** Proposes a command. Completes when it is applied, or with why it was not. */
+  /**
+   * Proposes a command. Completes when it is applied, or with why it was not. At most {@link
+   * Settings#maxPendingWrites()} writes wait for an answer at once: beyond that a write is refused
+   * at once with a reason that starts with {@link #OVERLOADED}, and nothing is proposed, so the
+   * caller may send it again later under the same session number. Shedding the excess keeps the
+   * latency of the writes already admitted from growing with the backlog.
+   */
   public CompletableFuture<Outcome> propose(byte[] command) {
     proposals.inc();
-    return change(cb -> replica.propose(command, cb));
+    int max = settings.maxPendingWrites();
+    if (pendingWrites.incrementAndGet() > max) {
+      pendingWrites.decrementAndGet();
+      shed.inc();
+      return CompletableFuture.completedFuture(
+          new Outcome.Rejected(OVERLOADED + ": " + max + " writes are waiting to commit"));
+    }
+    // The count drops before the outcome is handed back, so a caller that sends its next write as
+    // soon as one is answered is never refused for its own earlier write.
+    return change(
+        cb ->
+            replica.propose(
+                command,
+                o -> {
+                  pendingWrites.decrementAndGet();
+                  cb.accept(o);
+                }),
+        pendingWrites::decrementAndGet);
+  }
+
+  /** Writes proposed on this node and not yet answered. */
+  public int pendingWrites() {
+    return pendingWrites.get();
   }
 
   public CompletableFuture<Outcome> addServer(Member m) {
-    return change(cb -> replica.addServer(m, cb));
+    return change(cb -> replica.addServer(m, cb), () -> {});
   }
 
   public CompletableFuture<Outcome> removeServer(String serverId) {
-    return change(cb -> replica.removeServer(serverId, cb));
+    return change(cb -> replica.removeServer(serverId, cb), () -> {});
   }
 
-  private CompletableFuture<Outcome> change(Consumer<Consumer<Outcome>> action) {
+  /** Runs {@code action} on the loop, or runs {@code refused} if the loop cannot take it. */
+  private CompletableFuture<Outcome> change(Consumer<Consumer<Outcome>> action, Runnable refused) {
     CompletableFuture<Outcome> f = new CompletableFuture<>();
     long start = System.nanoTime();
     Consumer<Outcome> done =
@@ -163,7 +224,8 @@ public final class NodeLoop implements AutoCloseable {
         };
     if (!submit(() -> action.accept(done))) {
       overloaded.inc();
-      f.complete(new Outcome.Rejected("node is overloaded"));
+      refused.run();
+      f.complete(new Outcome.Rejected(OVERLOADED + ": the event loop's queue is full"));
     }
     return f;
   }
@@ -199,7 +261,7 @@ public final class NodeLoop implements AutoCloseable {
     }
     if (!submit(task)) {
       overloaded.inc();
-      f.complete(new ReadResult.Failed<>("node is overloaded"));
+      f.complete(new ReadResult.Failed<>(OVERLOADED + ": the event loop's queue is full"));
     }
     return f;
   }
