@@ -72,6 +72,38 @@ jobs:
       - name: Catch up from a 4 GiB snapshot with a 256 MiB heap
         run: ./gradlew largeTest
 
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      # A short run of the Linux benchmark on three and five pinned nodes, to keep the script
+      # working. The numbers from a shared runner are not recorded anywhere.
+      - name: Linux benchmark, three and five nodes on fixed CPU sets
+        run: DURATION=2s WARMUP=1s CLIENTS=4 bench/linux/run.sh 3 5
+      - name: Check the recorded results
+        run: |
+          python3 - bench/results/linux-*.json <<'PY'
+          import json, sys
+          paths = sys.argv[1:]
+          assert len(paths) == 1, paths
+          doc = json.load(open(paths[0]))
+          assert [r["nodes"] for r in doc["runs"]] == [3, 5], doc["runs"]
+          for run in doc["runs"]:
+              assert len(run["node_cpus"]) == run["nodes"], run
+              assert all(n["cpus"] for n in run["node_cpus"]) and run["client_cpus"], run
+              assert [r["workload"] for r in run["results"]] == ["write", "read-linearizable", "read-lease"]
+              for r in run["results"]:
+                  assert r["ops"] > 0 and r["errors"] == 0, r
+                  assert 0 < r["p50_us"] <= r["p99_us"] <= r["p999_us"] <= r["max_us"], r
+                  print(run["nodes"], r["workload"], r["ops_per_s"], "ops/s", r["p999_us"], "us p999")
+          PY
+
   audit:
     runs-on: ubuntu-latest
     steps:

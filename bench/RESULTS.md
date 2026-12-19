@@ -1,5 +1,35 @@
 # Benchmark results
 
+## Three and five nodes on fixed CPU sets
+
+`bench/linux/run.sh` runs on Linux only. It starts three-node and five-node clusters as separate JVMs, each node with `-Xms512m -Xmx512m`. Every node and the benchmark client run under `taskset` on CPU sets of their own: the client gets the last quarter of the CPUs, and the nodes share the rest out in blocks, in member order. The script reads each process's affinity back from the kernel and records it beside the numbers. Each round starts fresh JVMs on an empty data directory, and the script reports ops/s and p50, p99 and p999 latency per workload. It writes a table to `bench/results/linux-<time>.txt` and the same numbers, with the machine, commit and CPU sets, to a `.json` file next to it. `ROUNDS`, `CLIENTS`, `DURATION`, `WARMUP`, `VALUE_SIZE`, `KEYS`, `WORKLOADS`, `CLIENT_CPUS`, `NODE_CPUS`, `HEAP` and `DATA_DIR` change the defaults. The script exits with an error if any request failed. CI runs a two-second version on every push to keep it working. Its numbers come from a shared runner and are not recorded.
+
+### 2026-12-19, Linux x86_64, 4 vCPUs
+
+The machine is a 4-vCPU Xeon VM at 2.30 GHz on kernel 6.18, with OpenJDK 21.0.13.1. The code is commit 1ff9c92 plus the script. `ROUNDS=3 bench/linux/run.sh` used 16 clients and 100-byte values over 1,000 keys, with a 3 s warmup and 15 s measured. The client ran on CPU 3. In the three-node cluster, n1, n2 and n3 each had one CPU (0, 1 and 2). Four CPUs cannot give five nodes one each, so in the five-node cluster n4 shared CPU 0 with n1 and n5 shared CPU 1 with n2. The script marks such runs as shared. The table gives the median of the three rounds. No request failed.
+
+```
+                         ops/s            p50 ms          p99 ms          p999 ms
+workload             3 nodes 5 nodes  3 nodes 5 nodes  3 nodes 5 nodes  3 nodes 5 nodes
+write                   4568    4368     2.53    2.56    12.93   13.44    20.48   21.76
+read-linearizable      13909   11981     0.98    1.22     6.21    4.86     8.58    7.23
+read-lease             17891   17728     0.86    0.86     2.08    2.18     3.81    4.16
+```
+
+Each round's ops/s for write / read-linearizable / read-lease:
+
+```
+3 nodes   3384/14155/17891   6075/13909/17574   4568/13188/19065
+5 nodes   4551/11981/17771   4220/11647/17381   4368/12289/17728
+```
+
+What the numbers say:
+
+- **Writes cost about the same with five nodes as with three.** A write still waits for a majority, now three acknowledgements instead of two, and the leader sends AppendEntries to four followers instead of two. The medians are 4,368 writes/s against 4,568, with p999 latency 1.3 ms higher. Write throughput varied most between rounds: 3,384 to 6,075 writes/s with three nodes. The disk is shared by every node, and each write waits for fsyncs on the leader and on a follower.
+- **Linearizable reads are 14% slower with five nodes.** Each read batch is confirmed by a heartbeat round, and the leader sends that round to four followers. Four of the five nodes also share CPUs in pairs. Lease reads have no such round, and their throughput is the same for both sizes.
+- **Pinning made the rounds more consistent than in the TLS runs above.** Reads varied by at most 9% between rounds. In the TLS runs above, on a similar VM where the nodes and the client shared all four CPUs, they varied by up to 24%. Separate CPU sets stop the client from taking CPU from the nodes.
+- **These runs do not measure follower reads.** Every benchmark client sends its requests to the first endpoint, n1. A linearizable read on n1 is served by n1, through ReadIndex forwarding if n1 is not the leader. So all reads went through one node. A five-node machine with a CPU per process, and clients spread over every node, is the next run (#28).
+
 ## TLS overhead on the peer and client paths
 
 `TLS=off|peer|client|all bench/run.sh local` starts three nodes as separate JVMs with TLS on neither path, on peer connections only (`--tls-scope peer`), on the client API only (`--tls-scope client`), or on both. The script makes a throwaway CA and one P-256 certificate per node with openssl. With `client` and `all`, the benchmark uses `https://` endpoints and pins that CA. Each client keeps one keep-alive connection per node, so a TLS handshake happens once per connection, not once per request. Peer connections are long-lived in the same way.

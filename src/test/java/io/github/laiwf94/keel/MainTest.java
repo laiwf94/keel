@@ -2,6 +2,7 @@ package io.github.laiwf94.keel;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -73,6 +74,7 @@ class MainTest {
       assertEquals(2, run(env, "put", "only-key"));
 
       Path log = tmp.resolve("acked.log");
+      Path benchJson = tmp.resolve("bench.json");
       assertEquals(
           0, run(env, "load", "--duration", "2s", "--clients", "3", "--out", log.toString()));
       assertTrue(out().contains("load done: acked="), out());
@@ -135,8 +137,26 @@ class MainTest {
               "--duration",
               "300ms",
               "--workloads",
-              "write,read-lease"));
+              "write,read-lease",
+              "--json",
+              benchJson.toString()));
       assertTrue(out().contains("read-lease"), out());
+      assertTrue(out().contains("p999 ms"), out());
+      Object parsed =
+          io.github.laiwf94.keel.codec.JsonReader.parse(Files.readAllBytes(benchJson), 4, 1000);
+      List<?> runs = assertInstanceOf(List.class, parsed);
+      assertEquals(2, runs.size());
+      Map<?, ?> lease = assertInstanceOf(Map.class, runs.get(1));
+      assertEquals("read-lease", lease.get("workload"));
+      assertEquals(2L, ((Number) lease.get("clients")).longValue());
+      assertEquals(0L, ((Number) lease.get("errors")).longValue());
+      assertTrue(((Number) lease.get("ops")).longValue() > 0, lease.toString());
+      long p50 = (Long) lease.get("p50_us");
+      long p99 = (Long) lease.get("p99_us");
+      long p999 = (Long) lease.get("p999_us");
+      assertTrue(0 < p50 && p50 <= p99 && p99 <= p999, lease.toString());
+      assertTrue(p999 <= (Long) lease.get("max_us"), lease.toString());
+      assertEquals(300L, lease.get("window_ms"));
       assertEquals(2, run(env, "bench", "--workloads", "everything"));
       assertEquals(2, run(env, "bench", "--clients", "0"));
       Files.writeString(log, "malformed\n", java.nio.file.StandardOpenOption.APPEND);

@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel.bench;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.laiwf94.keel.client.KeelClient;
@@ -48,6 +49,45 @@ class BenchTest {
       small.record(r.nextInt(64));
     }
     assertTrue(small.percentile(50) < 64);
+  }
+
+  @Test
+  void reportsP999InTheTableAndAsJson() {
+    LatencyHistogram h = new LatencyHistogram();
+    for (long v = 1; v <= 10_000; v++) {
+      h.record(v < 9_990 ? 1_000 : 50_000 + v);
+    }
+    Bench.Result r =
+        new Bench.Result(Bench.Workload.READ_LEASE, 8, 10_000, 3, Duration.ofSeconds(4), h);
+    String header = Bench.header();
+    String row = Bench.row(r);
+    assertTrue(header.contains("p99 ms") && header.contains("p999 ms"), header);
+    String[] cols = row.trim().split("\\s+", -1);
+    assertEquals("read-lease", cols[0]);
+    assertEquals("2500", cols[2]);
+    assertEquals(String.format(java.util.Locale.ROOT, "%.2f", h.percentile(50) / 1000.0), cols[3]);
+    assertEquals(String.format(java.util.Locale.ROOT, "%.2f", h.percentile(99) / 1000.0), cols[4]);
+    assertEquals(
+        String.format(java.util.Locale.ROOT, "%.2f", h.percentile(99.9) / 1000.0), cols[5]);
+    assertTrue(Double.parseDouble(cols[3]) < 1.1 && Double.parseDouble(cols[5]) > 50, row);
+    assertEquals("60.00", cols[6]);
+    assertEquals("3", cols[7]);
+    Object parsed =
+        io.github.laiwf94.keel.codec.JsonReader.parse(
+            Bench.json(List.of(r)).getBytes(StandardCharsets.UTF_8), 4, 100);
+    java.util.Map<?, ?> m = (java.util.Map<?, ?>) assertInstanceOf(List.class, parsed).get(0);
+    assertEquals("read-lease", m.get("workload"));
+    assertEquals(8L, m.get("clients"));
+    assertEquals(10_000L, m.get("ops"));
+    assertEquals(3L, m.get("errors"));
+    assertEquals(4_000L, m.get("window_ms"));
+    assertEquals(2_500L, m.get("ops_per_s"));
+    assertEquals(h.percentile(50), m.get("p50_us"));
+    assertEquals(h.percentile(99), m.get("p99_us"));
+    assertEquals(h.percentile(99.9), m.get("p999_us"));
+    assertEquals(60_000L, m.get("max_us"));
+    assertTrue((Long) m.get("p999_us") > 50_000, m.toString());
+    assertEquals("[]", Bench.json(List.of()));
   }
 
   @Test

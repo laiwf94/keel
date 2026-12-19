@@ -65,6 +65,7 @@ public final class Main {
                                    (--duration, --clients, --out, --prefix, --stop-file)
         verify                     read back every write recorded by load
         bench                      measure throughput and latency (--workloads write,read-linearizable,read-lease)
+                                   (--clients, --keys, --value-size, --warmup, --duration, --json FILE)
 
       client options: --endpoints http://h:p,...  --token T  (or KEEL_ENDPOINTS, KEEL_TOKEN)
                       --tls-ca ca.crt  trust only this CA for https:// endpoints (KEEL_TLS_CA)

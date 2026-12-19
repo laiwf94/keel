@@ -152,7 +152,10 @@ final class Workloads {
     return lost.get() == 0 ? 0 : 1;
   }
 
-  /** Runs the benchmark workloads one after another and prints a table. */
+  /**
+   * Runs the benchmark workloads one after another and prints a table. With {@code --json <file>},
+   * also writes the results to that file as a JSON array.
+   */
   static int bench(Main.Args a, PrintStream out)
       throws Main.UsageException, IOException, InterruptedException {
     List<Bench.Workload> workloads = new ArrayList<>();
@@ -171,12 +174,18 @@ final class Workloads {
     }
     Duration warmup = a.duration("warmup", "2s");
     Duration measure = a.duration("duration", "10s");
+    Optional<Path> json = a.get("json").map(Path::of);
     KeelClient.Options opts = Main.clientOptions(a, a.get("token"));
     out.println(Bench.header());
+    List<Bench.Result> results = new ArrayList<>();
     for (Bench.Workload w : workloads) {
       Bench.Result r =
           Bench.run(() -> new KeelClient(opts), w, clients, keys, valueSize, warmup, measure);
+      results.add(r);
       out.println(Bench.row(r));
+    }
+    if (json.isPresent()) {
+      Files.writeString(json.get(), Bench.json(results) + "\n", StandardCharsets.UTF_8);
     }
     return 0;
   }

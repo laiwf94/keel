@@ -2,9 +2,11 @@ package io.github.laiwf94.keel.bench;
 
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
+import io.github.laiwf94.keel.obs.Json;
 import java.io.PrintStream;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
@@ -126,12 +128,13 @@ public final class Bench {
   public static String header() {
     return String.format(
         Locale.ROOT,
-        "%-18s %7s %10s %9s %9s %9s %7s",
+        "%-18s %7s %10s %9s %9s %9s %9s %7s",
         "workload",
         "clients",
         "ops/s",
         "p50 ms",
         "p99 ms",
+        "p999 ms",
         "max ms",
         "errors");
   }
@@ -139,14 +142,40 @@ public final class Bench {
   public static String row(Result r) {
     return String.format(
         Locale.ROOT,
-        "%-18s %7d %10.0f %9.2f %9.2f %9.2f %7d",
+        "%-18s %7d %10.0f %9.2f %9.2f %9.2f %9.2f %7d",
         r.workload().name().toLowerCase(Locale.ROOT).replace('_', '-'),
         r.clients(),
         r.opsPerSecond(),
         r.h().percentile(50) / 1000.0,
         r.h().percentile(99) / 1000.0,
+        r.h().percentile(99.9) / 1000.0,
         r.h().max() / 1000.0,
         r.errors());
+  }
+
+  /**
+   * The results as a JSON array, one object per run, for scripts that collect and compare runs.
+   * Every number is an integer: latencies are in microseconds, and the window in milliseconds.
+   */
+  public static String json(List<Result> results) {
+    List<Object> runs = new ArrayList<>();
+    for (Result r : results) {
+      LinkedHashMap<String, Object> m = new LinkedHashMap<>();
+      m.put("workload", r.workload().name().toLowerCase(Locale.ROOT).replace('_', '-'));
+      m.put("clients", r.clients());
+      m.put("ops", r.ops());
+      m.put("errors", r.errors());
+      m.put("window_ms", r.window().toMillis());
+      m.put("ops_per_s", Math.round(r.opsPerSecond()));
+      m.put("p50_us", r.h().percentile(50));
+      m.put("p99_us", r.h().percentile(99));
+      m.put("p999_us", r.h().percentile(99.9));
+      m.put("max_us", r.h().max());
+      runs.add(m);
+    }
+    StringBuilder sb = new StringBuilder();
+    Json.value(sb, runs);
+    return sb.toString();
   }
 
   public static void print(PrintStream out, List<Result> results) {
