@@ -70,6 +70,11 @@ tasks.test {
         excludeTags("large")
     }
     maxHeapSize = "1g"
+    // GC pauses and safepoints of the test JVM, so a test that fails on an unexpected election can
+    // be matched with a pause (#89, #90). CI uploads build/reports/ when the job fails.
+    val jvmLog = layout.buildDirectory.file("reports/test-jvm.log").get().asFile
+    jvmArgs("-Xlog:gc,safepoint:file=${jvmLog.absolutePath}:uptime,level,tags")
+    doFirst { jvmLog.parentFile.mkdirs() }
     // Simulation seeds: -Dkeel.sim.seeds=N runs N seeds per simulation test, -Dkeel.sim.seed=S
     // replays one, -Dkeel.sim.faults and -Dkeel.sim.steps replay it with only those faults and
     // client steps, and -Dkeel.sim.shrink=true shrinks it (at most -Dkeel.sim.shrink.budget

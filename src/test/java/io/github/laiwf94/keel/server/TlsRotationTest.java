@@ -71,6 +71,23 @@ class TlsRotationTest {
     Files.copy(next.key(), files.key(), StandardCopyOption.REPLACE_EXISTING);
   }
 
+  /** Every node's role and term, such as {@code n1 leader 2, n2 follower 2, n3 follower 2}. */
+  static String roles(LocalCluster c) {
+    StringBuilder sb = new StringBuilder();
+    new java.util.TreeMap<>(c.servers)
+        .forEach(
+            (id, s) -> {
+              NodeStatus st = s.loop().status();
+              sb.append(sb.isEmpty() ? "" : ", ")
+                  .append(id)
+                  .append(' ')
+                  .append(st.role().name().toLowerCase(java.util.Locale.ROOT))
+                  .append(' ')
+                  .append(st.term());
+            });
+    return sb.toString();
+  }
+
   @Test
   void rotatingEveryNodesCertificateUnderLoadFailsNoRequestAndDropsNoConnection() throws Exception {
     TestPki ca = TestPki.ca(tmp.resolve("pki"), "keel-ca");
@@ -83,84 +100,102 @@ class TlsRotationTest {
         c.httpTls.put(id, f);
       }
       c.startAll();
-      String leader = c.leaderId();
-      long term = c.servers.get(leader).loop().status().term();
-      Map<String, Long> rejectedBefore = new HashMap<>();
-      c.servers.forEach((id, s) -> rejectedBefore.put(id, s.transport().rejectedCount()));
+      try (StallSampler stalls = new StallSampler()) {
+        String leader = c.leaderId();
+        long term = c.servers.get(leader).loop().status().term();
+        Map<String, Long> rejectedBefore = new HashMap<>();
+        c.servers.forEach((id, s) -> rejectedBefore.put(id, s.transport().rejectedCount()));
 
-      AtomicBoolean stop = new AtomicBoolean();
-      AtomicLong acknowledged = new AtomicLong();
-      ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
-      List<Thread> writers = new java.util.ArrayList<>();
-      for (int w = 0; w < 4; w++) {
-        int writer = w;
-        writers.add(
-            Thread.ofVirtual()
-                .start(
-                    () -> {
-                      try (KeelClient k =
-                          HttpsTest.client(
-                              c,
-                              leader,
-                              Optional.of(Tls.trusting(ca.caCert())),
-                              Duration.ofSeconds(10))) {
-                        k.openSession();
-                        for (int i = 0; !stop.get(); i++) {
-                          k.put("w" + writer + "-" + i, "v".getBytes(StandardCharsets.UTF_8));
-                          acknowledged.incrementAndGet();
+        AtomicBoolean stop = new AtomicBoolean();
+        AtomicLong acknowledged = new AtomicLong();
+        ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
+        List<Thread> writers = new java.util.ArrayList<>();
+        for (int w = 0; w < 4; w++) {
+          int writer = w;
+          writers.add(
+              Thread.ofVirtual()
+                  .start(
+                      () -> {
+                        try (KeelClient k =
+                            HttpsTest.client(
+                                c,
+                                leader,
+                                Optional.of(Tls.trusting(ca.caCert())),
+                                Duration.ofSeconds(10))) {
+                          k.openSession();
+                          for (int i = 0; !stop.get(); i++) {
+                            k.put("w" + writer + "-" + i, "v".getBytes(StandardCharsets.UTF_8));
+                            acknowledged.incrementAndGet();
+                          }
+                        } catch (KeelException | IOException | RuntimeException e) {
+                          failures.add(e);
+                        } catch (InterruptedException e) {
+                          Thread.currentThread().interrupt();
                         }
-                      } catch (KeelException | IOException | RuntimeException e) {
-                        failures.add(e);
-                      } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                      }
-                    }));
-      }
-      await(() -> acknowledged.get() > 200, Duration.ofSeconds(30), "writes before rotating");
+                      }));
+        }
+        await(() -> acknowledged.get() > 200, Duration.ofSeconds(30), "writes before rotating");
 
-      for (String id : List.of("n1", "n2", "n3")) {
-        Tls.Files next = ca.issue(id + "-next");
-        TlsReloader r = c.servers.get(id).tlsReloader().orElseThrow();
-        long before = acknowledged.get();
-        rotate(next, files.get(id));
-        await(() -> r.reloads() == 1, Duration.ofSeconds(10), id + " reloading");
-        assertEquals(
-            serialOf(next.cert()),
-            servedSerial(ca.caCert(), c.servers.get(id).httpPort()),
-            id + " presents its new certificate on new connections");
+        for (String id : List.of("n1", "n2", "n3")) {
+          Tls.Files next = ca.issue(id + "-next");
+          TlsReloader r = c.servers.get(id).tlsReloader().orElseThrow();
+          long before = acknowledged.get();
+          rotate(next, files.get(id));
+          await(() -> r.reloads() == 1, Duration.ofSeconds(10), id + " reloading");
+          assertEquals(
+              serialOf(next.cert()),
+              servedSerial(ca.caCert(), c.servers.get(id).httpPort()),
+              id + " presents its new certificate on new connections");
+          await(
+              () -> acknowledged.get() > before + 100,
+              Duration.ofSeconds(30),
+              "writes after " + id);
+        }
+        stop.set(true);
+        for (Thread t : writers) {
+          t.join(30_000);
+        }
+
+        assertTrue(failures.isEmpty(), "failed requests: " + failures);
+        // An election here has had three explanations (#89); the message tells them apart.
+        String why =
+            "leader "
+                + leader
+                + " in term "
+                + term
+                + " at the start; now "
+                + roles(c)
+                + "; the longest JVM stall was "
+                + stalls.longestMillis()
+                + " ms, with "
+                + stalls.stallsOver100ms()
+                + " over 100 ms";
+        assertEquals(leader, c.leaderId(), "no election: " + why);
+        assertEquals(term, c.servers.get(leader).loop().status().term(), why);
+        c.servers.forEach(
+            (id, s) ->
+                assertEquals(
+                    rejectedBefore.get(id),
+                    s.transport().rejectedCount(),
+                    id + ": no peer connection was cut"));
+        // Peers still dial and accept with the new certificates: replace a follower's connection.
+        String follower =
+            c.ports.keySet().stream().filter(i -> !i.equals(leader)).findFirst().get();
+        c.stop(follower);
+        c.start(follower);
+        try (KeelClient k =
+            HttpsTest.client(
+                c, leader, Optional.of(Tls.trusting(ca.caCert())), Duration.ofSeconds(15))) {
+          k.openSession();
+          k.put("after", "rotation".getBytes(StandardCharsets.UTF_8));
+        }
         await(
-            () -> acknowledged.get() > before + 100, Duration.ofSeconds(30), "writes after " + id);
+            () ->
+                c.servers.get(follower).loop().status().commitIndex()
+                    >= c.servers.get(leader).loop().status().commitIndex(),
+            Duration.ofSeconds(30),
+            follower + " catching up over connections made with the new certificates");
       }
-      stop.set(true);
-      for (Thread t : writers) {
-        t.join(30_000);
-      }
-
-      assertTrue(failures.isEmpty(), "failed requests: " + failures);
-      assertEquals(leader, c.leaderId(), "no election");
-      assertEquals(term, c.servers.get(leader).loop().status().term());
-      c.servers.forEach(
-          (id, s) ->
-              assertEquals(
-                  rejectedBefore.get(id),
-                  s.transport().rejectedCount(),
-                  id + ": no peer connection was cut"));
-      // Peers still dial and accept with the new certificates: replace a follower's connection.
-      String follower = c.ports.keySet().stream().filter(i -> !i.equals(leader)).findFirst().get();
-      c.stop(follower);
-      c.start(follower);
-      try (KeelClient k =
-          HttpsTest.client(
-              c, leader, Optional.of(Tls.trusting(ca.caCert())), Duration.ofSeconds(15))) {
-        k.openSession();
-        k.put("after", "rotation".getBytes(StandardCharsets.UTF_8));
-      }
-      await(
-          () ->
-              c.servers.get(follower).loop().status().commitIndex()
-                  >= c.servers.get(leader).loop().status().commitIndex(),
-          Duration.ofSeconds(30),
-          follower + " catching up over connections made with the new certificates");
     }
   }
 
