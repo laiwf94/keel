@@ -3,7 +3,14 @@ FROM eclipse-temurin:21.0.8_9-jdk@sha256:7d1d666ddafac14da0ded6b4b076becf76cf88b
 WORKDIR /src
 COPY gradlew settings.gradle.kts build.gradle.kts gradle.lockfile ./
 COPY gradle gradle
-RUN ./gradlew --no-daemon -q dependencies > /dev/null
+# Maven Central sometimes answers 429 to shared CI runners; one throttled response should not fail
+# the build, so try the download a few times with a growing pause. A real error still fails.
+RUN for attempt in 1 2 3 4; do \
+      ./gradlew --no-daemon -q dependencies > /dev/null && exit 0; \
+      echo "dependency download failed (attempt $attempt), retrying" >&2; \
+      sleep $((attempt * 20)); \
+    done; \
+    exit 1
 COPY src/main src/main
 RUN ./gradlew --no-daemon -q jar \
  && cp build/libs/keel-0.1.0.jar /keel.jar \
