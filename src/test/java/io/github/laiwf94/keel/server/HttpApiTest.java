@@ -214,6 +214,10 @@ class HttpApiTest {
     }
     assertEquals(
         400, send(req(leader, "/v1/kv/c?consistency=eventual").GET().build()).statusCode());
+    // A linearizable read on a follower sees the write the leader acknowledged.
+    HttpResponse<String> onFollower = send(req(follower, "/v1/kv/c").GET().build());
+    assertEquals(200, onFollower.statusCode(), onFollower.body());
+    assertEquals("1", onFollower.body());
     // A stale read on a follower answers locally instead of redirecting.
     HttpResponse<String> stale = send(req(follower, "/v1/kv/c?consistency=stale").GET().build());
     assertTrue(stale.statusCode() == 200 || stale.statusCode() == 404);
@@ -562,13 +566,17 @@ class HttpApiTest {
     assertTrue(!range.body().contains("\"value\""), range.body());
     assertTrue(range.body().contains("\"version\":"), range.body());
 
-    // A follower serves stale scans itself and redirects the rest, keeping the query.
+    // A follower serves stale scans itself, linearizable ones through the leader, and redirects
+    // lease scans, keeping the query.
     HttpResponse<String> stale = scan(follower, "prefix=scan/p/&consistency=stale&limit=1");
     assertEquals(200, stale.statusCode(), stale.body());
-    HttpResponse<String> redirected = scan(follower, "prefix=scan/p/&limit=1");
+    HttpResponse<String> linearizable = scan(follower, "prefix=scan/p/&limit=2");
+    assertEquals(200, linearizable.statusCode(), linearizable.body());
+    assertEquals(java.util.List.of("scan/p/00", "scan/p/01"), scannedKeys(linearizable.body()));
+    HttpResponse<String> redirected = scan(follower, "prefix=scan/p/&limit=1&consistency=lease");
     assertEquals(307, redirected.statusCode());
     assertEquals(
-        cluster.url(leader) + "/v1/kv?prefix=scan/p/&limit=1",
+        cluster.url(leader) + "/v1/kv?prefix=scan/p/&limit=1&consistency=lease",
         redirected.headers().firstValue("Location").orElseThrow());
   }
 

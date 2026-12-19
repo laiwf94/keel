@@ -322,8 +322,14 @@ final class SimKvClient {
       return;
     }
     long gen = ++attempt;
+    // Half the linearizable reads go to a random node, so followers serve them by forwarding to
+    // the leader and the checker sees those answers too.
+    String at =
+        readMode == ReadMode.LINEARIZABLE && sim.rnd.nextBoolean()
+            ? nodeIds.get(sim.rnd.nextInt(nodeIds.size()))
+            : target;
     sim.read(
-        target,
+        at,
         readMode,
         (node, o) -> {
           if (gen != attempt) {

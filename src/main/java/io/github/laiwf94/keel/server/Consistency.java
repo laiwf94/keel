@@ -6,7 +6,10 @@ import java.util.Optional;
 
 /** Read consistency a client asks for. */
 public enum Consistency {
-  /** ReadIndex on the leader. The default. */
+  /**
+   * ReadIndex: the leader confirms it still leads with a heartbeat round. A follower forwards the
+   * read to the leader and serves it once it has applied the index the leader returns. The default.
+   */
   LINEARIZABLE,
   /** Leader lease; see {@link ReadMode#LEASE} for the clock assumption. */
   LEASE,

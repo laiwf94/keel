@@ -130,7 +130,8 @@ public final class Replica {
 
   /**
    * Asks to serve a read. The callback runs on this replica's thread once the read is safe (or has
-   * failed), so it can read the state machine directly.
+   * failed), so it can read the state machine directly. A follower forwards linearizable reads to
+   * its leader and serves them itself; see {@link RaftNode#read}.
    */
   public void read(ReadMode mode, Consumer<ReadOutcome> callback) {
     long context = ++nextReadContext;
@@ -148,16 +149,20 @@ public final class Replica {
    *
    * <p>A leader's AppendEntries and InstallSnapshot messages go out before the fsync: they promise
    * nothing about the leader's own disk, so the leader writes in parallel with its followers
-   * (thesis section 10.2.1) and counts itself toward a commit only once its fsync returns. Every
-   * other message (votes, acknowledgements) waits for the fsync, because it is a promise about
-   * durable state.
+   * (thesis section 10.2.1) and counts itself toward a commit only once its fsync returns. Read
+   * index requests and answers go out early too: they are about the commit index and the heartbeat
+   * round, never about this node's disk. Every other message (votes, acknowledgements) waits for
+   * the fsync, because it is a promise about durable state.
    */
   public void process() {
     for (int round = 0; round < 4; round++) {
       Ready r = node.ready();
       List<Message> afterSync = new ArrayList<>();
       for (Message m : r.messages()) {
-        if (m instanceof Message.AppendRequest || m instanceof Message.SnapshotRequest) {
+        if (m instanceof Message.AppendRequest
+            || m instanceof Message.SnapshotRequest
+            || m instanceof Message.ReadIndexRequest
+            || m instanceof Message.ReadIndexResponse) {
           transport.accept(m);
         } else {
           afterSync.add(m);
@@ -178,6 +183,13 @@ public final class Replica {
     for (Entry e : r.committed()) {
       apply(e);
     }
+    for (long context : r.readsFailed()) {
+      Consumer<ReadOutcome> cb = reads.remove(context);
+      if (cb != null) {
+        cb.accept(
+            new ReadOutcome.Failed("leadership changed or the leader did not confirm the read"));
+      }
+    }
     for (Ready.ReadState rs : r.reads()) {
       Consumer<ReadOutcome> cb = reads.remove(rs.context());
       if (cb != null) {
@@ -196,15 +208,6 @@ public final class Replica {
     status = r.status();
     if (status.role() != RaftNode.Role.LEADER || status.term() != before.term()) {
       failPending("leadership changed before the entry was applied");
-      failReads();
-    }
-  }
-
-  private void failReads() {
-    List<Consumer<ReadOutcome>> all = new ArrayList<>(reads.values());
-    reads.clear();
-    for (Consumer<ReadOutcome> cb : all) {
-      cb.accept(new ReadOutcome.Failed("leadership changed before the read was confirmed"));
     }
   }
 

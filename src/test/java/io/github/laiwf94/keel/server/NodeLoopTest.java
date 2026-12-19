@@ -130,9 +130,21 @@ class NodeLoopTest {
       assertEquals("v", ((ReadResult.Value<String>) r).value(), c.name());
     }
     NodeLoop follower = loops.stream().filter(l -> l != leader).findFirst().orElseThrow();
+    // A follower serves a linearizable read through the leader, after applying the write, and
+    // sends lease reads to the leader.
+    KvMachine followerKv = (KvMachine) follower.machine();
+    ReadResult<String> forwarded =
+        follower
+            .read(
+                Consistency.LINEARIZABLE,
+                () -> new String(followerKv.get("k").orElseThrow().bytes(), StandardCharsets.UTF_8))
+            .get(5, TimeUnit.SECONDS);
+    ReadResult.Value<?> fv = assertInstanceOf(ReadResult.Value.class, forwarded);
+    assertEquals("v", fv.value());
+    assertTrue(fv.appliedIndex() >= a.index());
     assertInstanceOf(
         ReadResult.NotLeader.class,
-        follower.read(Consistency.LINEARIZABLE, () -> 1).get(5, TimeUnit.SECONDS));
+        follower.read(Consistency.LEASE, () -> 1).get(5, TimeUnit.SECONDS));
     assertInstanceOf(
         Outcome.NotLeader.class, follower.propose(put("a", "b")).get(5, TimeUnit.SECONDS));
     assertTrue(logs.toString(StandardCharsets.UTF_8).contains("\"event\":\"role\""));

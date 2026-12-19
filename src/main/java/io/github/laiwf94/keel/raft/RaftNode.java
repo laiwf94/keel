@@ -2,6 +2,8 @@ package io.github.laiwf94.keel.raft;
 
 import io.github.laiwf94.keel.raft.Message.AppendRequest;
 import io.github.laiwf94.keel.raft.Message.AppendResponse;
+import io.github.laiwf94.keel.raft.Message.ReadIndexRequest;
+import io.github.laiwf94.keel.raft.Message.ReadIndexResponse;
 import io.github.laiwf94.keel.raft.Message.SnapshotRequest;
 import io.github.laiwf94.keel.raft.Message.SnapshotResponse;
 import io.github.laiwf94.keel.raft.Message.SnapshotResult;
@@ -114,8 +116,14 @@ public final class RaftNode {
   private boolean leaseRevoked;
   private long termStartIndex;
 
-  // Reads (thesis section 6.4). Time is counted in ticks for the lease.
-  private record PendingRead(long context, ReadMode mode, long index, long seq) {}
+  // Reads (thesis section 6.4). Time is counted in ticks for the lease. A read a follower
+  // forwarded has that follower as its origin and its batch number as its context; a read of the
+  // leader's own has no origin.
+  private record PendingRead(long context, ReadMode mode, long index, long seq, String origin) {}
+
+  // A batch of reads this follower forwarded to its leader: the leader, the tick it went out at,
+  // and the contexts of the reads in it.
+  private record Forwarded(String leader, long sentAt, List<Long> contexts) {}
 
   private long now;
   private long clockFloor;
@@ -124,7 +132,13 @@ public final class RaftNode {
   private final List<PendingRead> readsAwaitingTermCommit = new ArrayList<>();
   private final ArrayDeque<PendingRead> readsAwaitingQuorum = new ArrayDeque<>();
   private final List<Ready.ReadState> readsReady = new ArrayList<>();
+  private final List<Long> readsFailed = new ArrayList<>();
   private boolean readRoundPending;
+  // Follower reads: those not yet sent to the leader, and the batches waiting for its answer, in
+  // the order they went out.
+  private final List<Long> readsToForward = new ArrayList<>();
+  private final LinkedHashMap<Long, Forwarded> forwarded = new LinkedHashMap<>();
+  private long forwardBatch;
 
   private final List<Message> outbox = new ArrayList<>();
   private Snapshot latestSnapshot;
@@ -242,6 +256,7 @@ public final class RaftNode {
     if (electionElapsed >= opts.electionTicks()) {
       bootGuard = false;
     }
+    expireForwardedReads();
     if (electionElapsed >= randomizedElectionTicks) {
       if (config().isVoter(id)) {
         campaign(true);
@@ -489,6 +504,9 @@ public final class RaftNode {
         send(new AppendResponse(id, m.from(), term, false, 0, 0, 0, 0, 0));
       } else if (m instanceof VoteRequest vr && vr.preVote()) {
         send(new VoteResponse(id, m.from(), term, false, true));
+      } else if (m instanceof ReadIndexRequest rq) {
+        // The follower learns the newer term from the refusal and fails the reads at once.
+        send(new ReadIndexResponse(id, rq.from(), term, rq.batch(), false, 0));
       }
       return;
     }
@@ -500,20 +518,37 @@ public final class RaftNode {
       case SnapshotRequest sr -> handleSnapshot(sr);
       case SnapshotResponse sr -> handleSnapshotResponse(sr);
       case TimeoutNow tn -> handleTimeoutNow(tn);
+      case ReadIndexRequest rq -> handleReadIndexRequest(rq);
+      case ReadIndexResponse rs -> handleReadIndexResponse(rs);
     }
   }
 
   /**
    * Asks to serve a read. Once it is safe, {@link Ready#reads()} carries the context with the index
-   * the state machine must have applied before answering.
+   * the state machine must have applied before answering; if it can no longer be confirmed, {@link
+   * Ready#readsFailed()} carries the context instead.
    *
-   * @throws NotLeaderException if this node is not the leader
+   * <p>A follower that knows its leader serves {@link ReadMode#LINEARIZABLE} reads too, by
+   * forwarding them (thesis section 6.4): it asks the leader for a read index, the leader confirms
+   * its leadership with a heartbeat round as for its own reads, and the follower serves the read
+   * once it has applied that index. The reads that arrive before the next {@link #ready()} share
+   * one request. Lease reads need the leader's own lease, so only the leader serves them.
+   *
+   * @throws NotLeaderException if this node is not the leader and cannot forward the read: it is
+   *     not a follower, knows no leader, or the read asks for a lease
    */
   public void read(long context, ReadMode mode) {
     if (role != Role.LEADER) {
-      throw new NotLeaderException(leaderId);
+      if (role != Role.FOLLOWER || leaderId.isEmpty() || mode != ReadMode.LINEARIZABLE) {
+        throw new NotLeaderException(leaderId);
+      }
+      readsToForward.add(context);
+      return;
     }
-    PendingRead r = new PendingRead(context, mode, 0, 0);
+    startOrQueue(new PendingRead(context, mode, 0, 0, NONE));
+  }
+
+  private void startOrQueue(PendingRead r) {
     // Until an entry of this term commits, the leader does not know the latest commit index.
     if (commitIndex < termStartIndex) {
       readsAwaitingTermCommit.add(r);
@@ -524,12 +559,85 @@ public final class RaftNode {
 
   private void startRead(PendingRead r) {
     if (r.mode() == ReadMode.LEASE && clock() < leaseExpiry) {
-      readsReady.add(new Ready.ReadState(r.context(), commitIndex));
+      serve(r, commitIndex);
       return;
     }
     // Every read that arrives before the next heartbeat round shares it.
-    readsAwaitingQuorum.add(new PendingRead(r.context(), r.mode(), commitIndex, seq + 1));
+    readsAwaitingQuorum.add(
+        new PendingRead(r.context(), r.mode(), commitIndex, seq + 1, r.origin()));
     readRoundPending = true;
+  }
+
+  /** Releases a confirmed read: to the driver, or to the follower that forwarded it. */
+  private void serve(PendingRead r, long index) {
+    if (r.origin().isEmpty()) {
+      readsReady.add(new Ready.ReadState(r.context(), index));
+    } else {
+      send(new ReadIndexResponse(id, r.origin(), term, r.context(), true, index));
+    }
+  }
+
+  /** A follower forwarded reads. Only a leader can confirm them; anyone else refuses at once. */
+  private void handleReadIndexRequest(ReadIndexRequest rq) {
+    if (role != Role.LEADER) {
+      send(new ReadIndexResponse(id, rq.from(), term, rq.batch(), false, 0));
+      return;
+    }
+    startOrQueue(new PendingRead(rq.batch(), ReadMode.LINEARIZABLE, 0, 0, rq.from()));
+  }
+
+  /** The leader answered a batch of forwarded reads. Answers this node no longer waits for drop. */
+  private void handleReadIndexResponse(ReadIndexResponse rs) {
+    Forwarded f = forwarded.get(rs.batch());
+    if (f == null || !f.leader().equals(rs.from())) {
+      return;
+    }
+    forwarded.remove(rs.batch());
+    for (long context : f.contexts()) {
+      if (rs.ok()) {
+        readsReady.add(new Ready.ReadState(context, rs.index()));
+      } else {
+        readsFailed.add(context);
+      }
+    }
+  }
+
+  /** Sends the reads that arrived since the last {@link #ready()} to the leader as one batch. */
+  private void forwardReads() {
+    if (readsToForward.isEmpty()) {
+      return;
+    }
+    long batch = ++forwardBatch;
+    forwarded.put(batch, new Forwarded(leaderId, now, List.copyOf(readsToForward)));
+    readsToForward.clear();
+    send(new ReadIndexRequest(id, leaderId, term, batch));
+  }
+
+  /**
+   * Fails forwarded batches the leader has not answered within an election timeout: the request or
+   * the answer was lost, or the leader cannot reach a majority. Failing them lets the client retry
+   * elsewhere instead of waiting on a leader that may never answer.
+   */
+  private void expireForwardedReads() {
+    var it = forwarded.values().iterator();
+    while (it.hasNext()) {
+      Forwarded f = it.next();
+      if (now - f.sentAt() < opts.electionTicks()) {
+        return;
+      }
+      readsFailed.addAll(f.contexts());
+      it.remove();
+    }
+  }
+
+  /** Fails every read this follower forwarded or was about to, when its leader or term changes. */
+  private void failForwardedReads() {
+    readsFailed.addAll(readsToForward);
+    readsToForward.clear();
+    for (Forwarded f : forwarded.values()) {
+      readsFailed.addAll(f.contexts());
+    }
+    forwarded.clear();
   }
 
   /** Releases reads and extends the lease once a majority has acknowledged a heartbeat round. */
@@ -550,7 +658,7 @@ public final class RaftNode {
     long quorumSeq = acked.get(config().quorum() - 1);
     while (!readsAwaitingQuorum.isEmpty() && readsAwaitingQuorum.peek().seq() <= quorumSeq) {
       PendingRead r = readsAwaitingQuorum.poll();
-      readsReady.add(new Ready.ReadState(r.context(), r.index()));
+      serve(r, r.index());
     }
     Long sentAt = seqSentAt.get(quorumSeq);
     if (sentAt != null && !leaseRevoked) {
@@ -572,14 +680,20 @@ public final class RaftNode {
       advanceReads();
     }
     readRoundPending = false;
+    if (role == Role.FOLLOWER) {
+      forwardReads();
+    }
     List<Entry> committed = new ArrayList<>();
     for (long i = handedOut + 1; i <= commitIndex; i++) {
       committed.add(log.entry(i));
     }
     handedOut = commitIndex;
-    Ready r = new Ready(outbox, Optional.ofNullable(toRestore), committed, readsReady, status());
+    Ready r =
+        new Ready(
+            outbox, Optional.ofNullable(toRestore), committed, readsReady, readsFailed, status());
     outbox.clear();
     readsReady.clear();
+    readsFailed.clear();
     toRestore = null;
     return r;
   }
@@ -601,6 +715,8 @@ public final class RaftNode {
     return !outbox.isEmpty()
         || commitIndex > handedOut
         || !readsReady.isEmpty()
+        || !readsFailed.isEmpty()
+        || !readsToForward.isEmpty()
         || toRestore != null
         || leaderWork;
   }
@@ -630,6 +746,7 @@ public final class RaftNode {
       role = Role.CANDIDATE;
     }
     leaderId = NONE;
+    failForwardedReads();
     votesGranted.clear();
     votesRejected.clear();
     votesGranted.add(id);
@@ -1170,6 +1287,11 @@ public final class RaftNode {
   }
 
   private void becomeFollower(long newTerm, String leader) {
+    if (newTerm > term || !leader.equals(leaderId)) {
+      // The batches went to a leader of an earlier term or to a different node; their answers, if
+      // any come, are dropped.
+      failForwardedReads();
+    }
     if (newTerm > term) {
       term = newTerm;
       dropInbound();
@@ -1207,10 +1329,22 @@ public final class RaftNode {
     broadcastHeartbeat();
   }
 
-  /** Drops reads that were not served. The driver fails them when it sees the role change. */
+  /**
+   * Fails the reads this node was confirming as leader: its own go to {@link Ready#readsFailed()},
+   * and each forwarding follower is told at once rather than left to time out.
+   */
   private void clearReads() {
+    List<PendingRead> dropped = new ArrayList<>(readsAwaitingTermCommit);
+    dropped.addAll(readsAwaitingQuorum);
     readsAwaitingTermCommit.clear();
     readsAwaitingQuorum.clear();
+    for (PendingRead r : dropped) {
+      if (r.origin().isEmpty()) {
+        readsFailed.add(r.context());
+      } else {
+        send(new ReadIndexResponse(id, r.origin(), term, r.context(), false, 0));
+      }
+    }
     readRoundPending = false;
     leaseExpiry = 0;
     seqSentAt.clear();

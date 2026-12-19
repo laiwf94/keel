@@ -53,7 +53,10 @@ class MessageCodecTest {
         new Message.SnapshotResponse("b", "a", 3, SnapshotResult.REJECTED, 7, 0, 0, 4),
         Message.SnapshotResponse.installed("b", "a", 3, 7, 9, 4),
         new Message.VoteRequest("a", "b", 4, 10, 3, false, true),
-        new Message.TimeoutNow("a", "b", 3));
+        new Message.TimeoutNow("a", "b", 3),
+        new Message.ReadIndexRequest("b", "a", 3, 17),
+        new Message.ReadIndexResponse("a", "b", 3, 17, true, 12),
+        new Message.ReadIndexResponse("a", "b", 4, 17, false, 0));
   }
 
   @Test

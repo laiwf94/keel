@@ -94,11 +94,14 @@ class HttpsTest {
       try (HttpClient h = HttpClient.newBuilder().sslContext(pinned).build()) {
         HttpResponse<String> r =
             h.send(
-                HttpRequest.newBuilder(URI.create(c.url(follower) + "/v1/kv/fruit?x=1")).build(),
+                HttpRequest.newBuilder(
+                        URI.create(c.url(follower) + "/v1/kv/fruit?consistency=lease"))
+                    .build(),
                 HttpResponse.BodyHandlers.ofString());
         assertEquals(307, r.statusCode());
         assertEquals(
-            c.url(leader) + "/v1/kv/fruit?x=1", r.headers().firstValue("Location").orElseThrow());
+            c.url(leader) + "/v1/kv/fruit?consistency=lease",
+            r.headers().firstValue("Location").orElseThrow());
         HttpResponse<String> health =
             h.send(
                 HttpRequest.newBuilder(URI.create(c.url(follower) + "/healthz")).build(),

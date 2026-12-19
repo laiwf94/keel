@@ -8,6 +8,8 @@ import io.github.laiwf94.keel.raft.Entry;
 import io.github.laiwf94.keel.raft.Message;
 import io.github.laiwf94.keel.raft.Message.AppendRequest;
 import io.github.laiwf94.keel.raft.Message.AppendResponse;
+import io.github.laiwf94.keel.raft.Message.ReadIndexRequest;
+import io.github.laiwf94.keel.raft.Message.ReadIndexResponse;
 import io.github.laiwf94.keel.raft.Message.SnapshotRequest;
 import io.github.laiwf94.keel.raft.Message.SnapshotResponse;
 import io.github.laiwf94.keel.raft.Message.SnapshotResult;
@@ -31,6 +33,8 @@ public final class MessageCodec {
   private static final int SNAPSHOT_REQUEST = 5;
   private static final int SNAPSHOT_RESPONSE = 6;
   private static final int TIMEOUT_NOW = 7;
+  private static final int READ_INDEX_REQUEST = 8;
+  private static final int READ_INDEX_RESPONSE = 9;
 
   /** Most entries accepted in one AppendEntries message. */
   public static final int MAX_ENTRIES = 100_000;
@@ -76,6 +80,14 @@ public final class MessageCodec {
         w.writeLong(s.nextOffset()).writeLong(s.matchIndex()).writeLong(s.seq());
       }
       case TimeoutNow t -> header(w, TIMEOUT_NOW, t);
+      case ReadIndexRequest q -> {
+        header(w, READ_INDEX_REQUEST, m);
+        w.writeLong(q.batch());
+      }
+      case ReadIndexResponse q -> {
+        header(w, READ_INDEX_RESPONSE, m);
+        w.writeLong(q.batch()).writeBoolean(q.ok()).writeLong(q.index());
+      }
     }
     return w.toByteArray();
   }
@@ -140,6 +152,9 @@ public final class MessageCodec {
                   from, to, term, result, r.readLong(), r.readLong(), r.readLong(), r.readLong());
             }
             case TIMEOUT_NOW -> new TimeoutNow(from, to, term);
+            case READ_INDEX_REQUEST -> new ReadIndexRequest(from, to, term, r.readLong());
+            case READ_INDEX_RESPONSE ->
+                new ReadIndexResponse(from, to, term, r.readLong(), r.readBoolean(), r.readLong());
             default -> throw new CodecException("unknown message type " + type);
           };
     } catch (IllegalArgumentException e) {

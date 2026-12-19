@@ -347,6 +347,35 @@ public sealed interface Message {
   }
 
   /**
+   * A follower asks its leader to confirm a batch of linearizable reads (thesis section 6.4). The
+   * leader treats it like reads of its own: it records its commit index, confirms with a heartbeat
+   * round that it still leads, and answers with that index. {@code batch} is the follower's own
+   * number for the reads it sent together, echoed in the reply.
+   */
+  record ReadIndexRequest(String from, String to, long term, long batch) implements Message {
+    public ReadIndexRequest {
+      check(from, to, term);
+      nonNegative(batch);
+    }
+  }
+
+  /**
+   * Reply to {@link ReadIndexRequest}. With {@code ok} the reads in {@code batch} may be served
+   * once the follower has applied {@code index}. Without it the sender could not confirm them,
+   * because it does not lead or stopped leading before a majority answered, and the reads fail.
+   */
+  record ReadIndexResponse(String from, String to, long term, long batch, boolean ok, long index)
+      implements Message {
+    public ReadIndexResponse {
+      check(from, to, term);
+      nonNegative(batch, index);
+      if (!ok && index != 0) {
+        throw new IllegalArgumentException("a refused read carries no index");
+      }
+    }
+  }
+
+  /**
    * Sent by a leader handing over leadership to a follower whose log matches its own: start an
    * election now, without waiting for a timeout and without a pre-vote (thesis section 3.10).
    */

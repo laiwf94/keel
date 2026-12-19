@@ -18,6 +18,7 @@ final class TestCluster {
   final Map<String, List<Entry>> applied = new LinkedHashMap<>();
   final Map<String, List<Snapshot>> restored = new LinkedHashMap<>();
   final Map<String, List<Ready.ReadState>> reads = new LinkedHashMap<>();
+  final Map<String, List<Long>> readsFailed = new LinkedHashMap<>();
   final Set<String> down = new HashSet<>();
   final Set<String> isolated = new HashSet<>();
   final Deque<Message> wire = new ArrayDeque<>();
@@ -43,6 +44,7 @@ final class TestCluster {
       applied.put(m.id(), new ArrayList<>());
       restored.put(m.id(), new ArrayList<>());
       reads.put(m.id(), new ArrayList<>());
+      readsFailed.put(m.id(), new ArrayList<>());
       start(m.id());
     }
   }
@@ -102,6 +104,7 @@ final class TestCluster {
         applied.get(e.getKey()).addAll(r.committed());
         r.snapshot().ifPresent(restored.get(e.getKey())::add);
         reads.get(e.getKey()).addAll(r.reads());
+        readsFailed.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).addAll(r.readsFailed());
       }
       if (wire.isEmpty()
           && nodes.entrySet().stream()
