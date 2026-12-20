@@ -2,7 +2,7 @@
 
 ## Three and five nodes on fixed CPU sets
 
-`bench/linux/run.sh` runs on Linux only. It starts three-node and five-node clusters as separate JVMs, each node with `-Xms512m -Xmx512m`. Every node and the benchmark client run under `taskset` on CPU sets of their own: the client gets the last quarter of the CPUs, and the nodes share the rest out in blocks, in member order. The script reads each process's affinity back from the kernel and records it beside the numbers. Each round starts fresh JVMs on an empty data directory, and the script reports ops/s and p50, p99 and p999 latency per workload. It writes a table to `bench/results/linux-<time>.txt` and the same numbers, with the machine, commit and CPU sets, to a `.json` file next to it. `ROUNDS`, `CLIENTS`, `DURATION`, `WARMUP`, `VALUE_SIZE`, `KEYS`, `WORKLOADS`, `CLIENT_CPUS`, `NODE_CPUS`, `HEAP` and `DATA_DIR` change the defaults. The script exits with an error if any request failed. CI runs a two-second version on every push to keep it working. Its numbers come from a shared runner and are not recorded.
+`bench/linux/run.sh` runs on Linux only. It starts three-node and five-node clusters as separate JVMs, each node with `-Xms512m -Xmx512m`. Every node and the benchmark client run under `taskset` on CPU sets of their own: the client gets the last quarter of the CPUs, and the nodes share the rest out in blocks, in member order. The script reads each process's affinity back from the kernel and records it beside the numbers. Each round starts fresh JVMs on an empty data directory, and the script reports ops/s and p50, p99 and p999 latency per workload. It writes a table to `bench/results/linux-<time>.txt` and the same numbers, with the machine, commit and CPU sets, to a `.json` file next to it. `ROUNDS`, `CLIENTS`, `DURATION`, `WARMUP`, `VALUE_SIZE`, `KEYS`, `WORKLOADS`, `CLIENT_CPUS`, `NODE_CPUS`, `HEAP`, `DATA_DIR` and `TARGET` change the defaults. `TARGET` picks the nodes the clients send to. `first`, the default, starts every client at n1. `leader` starts every client at the node that won the election, so the leader serves every read. `all` starts client *i* at node *i* modulo the cluster size (`keel bench --spread`), so each follower serves its share of linearizable reads through ReadIndex forwarding. Writes and lease reads sent to a follower are still redirected to the leader. The run file records the target and each round's leader, and compare mode refuses to compare runs with different targets. Files from before `TARGET` count as `first`. The script exits with an error if any request failed. CI runs a two-second version on every push to keep it working. Its numbers come from a shared runner and are not recorded.
 
 ### Baseline and compare mode
 
@@ -19,6 +19,46 @@ read-lease         14999   15268     0.99    0.98     2.91    2.78     5.82    5
 ```
 
 A second `--compare` run straight after, on the same code and machine, flagged 3 of the 24 numbers: three-node write p999 +5.3%, five-node write p50 +6.0% and p999 +5.5%. Every other number was within 5% or better. Three-node writes were 24% faster than the baseline, and three-node linearizable reads 15% faster. With one shared disk, writes vary by more than 5% between runs of identical code on this VM: three-node write throughput ranged from 2,913 to 4,829 ops/s across the six rounds. So on a VM like this one, a flag means "rerun and look", not "regressed". Run `--compare` twice, and treat a number as a regression only if both runs flag it. A machine with a local NVMe disk and no neighbours would make the 5% threshold meaningful on its own.
+
+### 2026-12-20, five nodes: leader-only reads against follower reads
+
+The machine is a 4-vCPU Xeon VM at 2.10 GHz on kernel 6.18, with OpenJDK 21.0.13.1. That is a slower CPU than the 2.30 GHz VM of the baseline, so compare these numbers with each other, not with the baseline. The code is commit 911de02 plus `TARGET` and `--spread`, which change no server code. Each case is `ROUNDS=3 WORKLOADS=read-linearizable,read-lease bench/linux/run.sh 5` with `TARGET=leader` or `TARGET=all`, 100-byte values over 1,000 keys, a 3 s warmup and 15 s measured. The five nodes ran on CPUs 0 to 2, with n4 sharing CPU 0 with n1 and n5 sharing CPU 1 with n2. The client ran on CPU 3. The leader was a different node in most rounds. The tables give the median of three rounds. No request failed.
+
+```
+                              ops/s               p50 ms          p99 ms          p999 ms
+clients  workload         leader     all      leader   all    leader   all     leader   all
+16       read-linearizable  6441    5652        1.82  1.63     10.24 12.93      16.13 19.71
+16       read-lease        13515   13050        1.04  0.99      5.31  6.59       8.58  9.73
+64       read-linearizable  5616    5450        8.96  8.96     44.03 35.33      60.93 48.64
+64       read-lease        10073   10375        3.01  4.29     31.74 28.67      41.47 40.45
+```
+
+Each round's linearizable reads/s, leader-only then spread: 6441/6123/6801 and 5134/6923/5652 with 16 clients, 5687/4956/5616 and 5450/5423/6045 with 64.
+
+A second pair of cases gave the client two CPUs (`CLIENT_CPUS=2`, 32 clients, linearizable reads only). The five nodes then shared CPUs 0 and 1: n1, n3 and n5 on CPU 0, and n2 and n4 on CPU 1.
+
+```
+target   ops/s (rounds)            p50 ms  p99 ms  p999 ms
+leader    7949 (7945/8748/7949)      3.01   13.82    20.22
+all       4562 (3845/5036/4562)      5.31   23.04    34.82
+```
+
+Sampling `top` for 5 s in the middle of a 16-client run of each target showed where the CPU went:
+
+```
+                     client   leader   each follower   whole machine idle
+TARGET=leader          90%      77%       13-20%             60%
+TARGET=all             95%      62%       45-52%             46%
+```
+
+What the numbers say:
+
+- **On this machine, follower reads add no read capacity.** With one client CPU, spreading the clients gave 5,652 linearizable reads/s against 6,441 with 16 clients, and 5,450 against 5,616 with 64. The rounds overlap, so the difference is about as large as the noise. With two client CPUs and the nodes on two, spreading cut throughput to 4,562 from 7,949. This run does not show the gain the roadmap asks for, and the next two points explain why.
+- **The client is the bottleneck, not the leader.** One benchmark JVM on one CPU sending 16 to 64 closed-loop HTTP requests used 90 to 95% of that CPU in both cases. The leader used 77%, and the machine was 60% idle. Follower reads did take load off the leader, which fell from 77% to 62% while each follower rose from about 15% to about 48%. But the client could not send more, so the work only moved.
+- **A follower read costs more CPU in total than a leader read.** The same number of reads used about 2.6 node CPUs spread against about 1.4 on the leader alone. Each follower's batch adds a ReadIndex request and answer, and the leader confirms each batch with its own heartbeat round to four followers. When the nodes are short of CPU, as on two CPUs for five nodes, that extra work is what limits throughput, and spreading halves it.
+- **Spreading does shorten the tail with 64 clients.** p99 fell from 44 ms to 35 ms and p999 from 61 ms to 49 ms. The leader's queue of HTTP requests is shorter when four other nodes take part of the load.
+- **Lease reads are the same either way.** Only the leader holds a lease, so a lease read sent to a follower is redirected, and the client then stays on the leader. Both targets give about 13,000 lease reads/s with 16 clients.
+- **What would show the gain.** Follower reads add capacity when the leader's CPU is the limit and the followers have CPU to spare. That needs a dedicated CPU or more per node and enough client CPU to load the leader fully: at least 5 node CPUs and 2 to 4 client CPUs, so 8 or more in all. A 4-vCPU VM cannot do that, so "a five-node Linux benchmark shows the added read capacity" in #28 is still open.
 
 ### 2026-12-19, Linux x86_64, 4 vCPUs
 
@@ -44,7 +84,7 @@ What the numbers say:
 - **Writes cost about the same with five nodes as with three.** A write still waits for a majority, now three acknowledgements instead of two, and the leader sends AppendEntries to four followers instead of two. The medians are 4,368 writes/s against 4,568, with p999 latency 1.3 ms higher. Write throughput varied most between rounds: 3,384 to 6,075 writes/s with three nodes. The disk is shared by every node, and each write waits for fsyncs on the leader and on a follower.
 - **Linearizable reads are 14% slower with five nodes.** Each read batch is confirmed by a heartbeat round, and the leader sends that round to four followers. Four of the five nodes also share CPUs in pairs. Lease reads have no such round, and their throughput is the same for both sizes.
 - **Pinning made the rounds more consistent than in the TLS runs above.** Reads varied by at most 9% between rounds. In the TLS runs above, on a similar VM where the nodes and the client shared all four CPUs, they varied by up to 24%. Separate CPU sets stop the client from taking CPU from the nodes.
-- **These runs do not measure follower reads.** Every benchmark client sends its requests to the first endpoint, n1. A linearizable read on n1 is served by n1, through ReadIndex forwarding if n1 is not the leader. So all reads went through one node. A five-node machine with a CPU per process, and clients spread over every node, is the next run (#28).
+- **These runs do not measure follower reads.** Every benchmark client sends its requests to the first endpoint, n1. A linearizable read on n1 is served by n1, through ReadIndex forwarding if n1 is not the leader. So all reads went through one node. A five-node machine with a CPU per process, and clients spread over every node, is the next run (#28). The 2026-12-20 run above spreads the clients, on this same kind of 4-vCPU VM.
 
 ## TLS overhead on the peer and client paths
 

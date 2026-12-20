@@ -65,7 +65,8 @@ public final class Main {
                                    (--duration, --clients, --out, --prefix, --stop-file)
         verify                     read back every write recorded by load
         bench                      measure throughput and latency (--workloads write,read-linearizable,read-lease)
-                                   (--clients, --keys, --value-size, --warmup, --duration, --json FILE)
+                                   (--clients, --keys, --value-size, --warmup, --duration, --json FILE,
+                                   --spread to start client i at endpoint i modulo their number)
         bench-baseline <run.json>  the medians over the rounds of a bench/linux/run.sh run, as a
                                    baseline (--out FILE, --note TEXT)
         bench-compare <baseline.json> <run.json>
@@ -98,7 +99,10 @@ public final class Main {
         String a = argv[i];
         if (a.startsWith("--")) {
           String name = a.substring(2);
-          if (name.equals("join") || name.equals("keys-only") || name.equals("ignore-setup")) {
+          if (name.equals("join")
+              || name.equals("keys-only")
+              || name.equals("ignore-setup")
+              || name.equals("spread")) {
             flags.put(name, "true");
             continue;
           }

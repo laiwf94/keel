@@ -4,6 +4,7 @@ import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
 import io.github.laiwf94.keel.obs.Json;
 import java.io.PrintStream;
+import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -11,7 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
+import java.util.function.IntFunction;
 
 /**
  * Closed-loop load: a fixed number of clients, each sending its next request as soon as the last
@@ -41,11 +42,27 @@ public final class Bench {
   private Bench() {}
 
   /**
-   * Runs one workload. {@code clients} supplies a new client per worker; each worker writes or
-   * reads keys {@code bench-0 .. bench-(keys-1)} with values of {@code valueSize} bytes.
+   * The settings with the endpoints rotated so that the client starts at endpoint {@code worker}
+   * modulo their number. Giving worker {@code i} these spreads the workers evenly over every node,
+   * so each node serves the reads of its own share; writes and lease reads sent to a follower are
+   * still redirected to the leader.
+   */
+  public static KeelClient.Options spread(KeelClient.Options opts, int worker) {
+    List<URI> eps = opts.endpoints();
+    int first = Math.floorMod(worker, eps.size());
+    List<URI> rotated = new ArrayList<>(eps.subList(first, eps.size()));
+    rotated.addAll(eps.subList(0, first));
+    return new KeelClient.Options(
+        rotated, opts.token(), opts.requestTimeout(), opts.retryFor(), opts.tls());
+  }
+
+  /**
+   * Runs one workload. {@code clients} makes a new client for each worker from its number, 0 to
+   * {@code workers - 1}; the preload uses worker 0's. Each worker writes or reads keys {@code
+   * bench-0 .. bench-(keys-1)} with values of {@code valueSize} bytes.
    */
   public static Result run(
-      Supplier<KeelClient> clients,
+      IntFunction<KeelClient> clients,
       Workload workload,
       int workers,
       int keys,
@@ -67,7 +84,7 @@ public final class Bench {
     for (int w = 0; w < workers; w++) {
       LatencyHistogram h = new LatencyHistogram();
       perThread.add(h);
-      KeelClient k = clients.get();
+      KeelClient k = clients.apply(w);
       threads.add(
           Thread.ofVirtual()
               .start(
@@ -112,9 +129,9 @@ public final class Bench {
     return new Result(workload, workers, all.count(), errors.get(), measure, all);
   }
 
-  private static void preload(Supplier<KeelClient> clients, int keys, byte[] value)
+  private static void preload(IntFunction<KeelClient> clients, int keys, byte[] value)
       throws InterruptedException {
-    try (KeelClient k = clients.get()) {
+    try (KeelClient k = clients.apply(0)) {
       for (int i = 0; i < keys; i++) {
         try {
           k.put("bench-" + i, value);

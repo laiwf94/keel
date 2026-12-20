@@ -32,6 +32,13 @@
 #   HEAP         each node's -Xms and -Xmx (512m)
 #   DATA_DIR     where the nodes' data directories go (a new directory under $TMPDIR)
 #   PORT_BASE    node i listens on PORT_BASE+i for peers and PORT_BASE+100+i for clients (17300)
+#   TARGET       which nodes the clients send to (first):
+#                  first   every client starts at n1, as a client given the endpoint list would
+#                  leader  every client starts at the node that won the election, so all reads are
+#                          served by the leader: the leader-only case
+#                  all     client i starts at node i modulo the size (keel bench --spread), so
+#                          followers serve their share of linearizable reads through ReadIndex;
+#                          writes and lease reads sent to a follower are redirected to the leader
 #   BASELINE     the baseline --compare and --save-baseline use (bench/baseline.json)
 #   THRESHOLD    the change in percent that --compare tolerates (5)
 #
@@ -80,6 +87,11 @@ keys=${KEYS:-1000}
 rounds=${ROUNDS:-1}
 heap=${HEAP:-512m}
 port_base=${PORT_BASE:-17300}
+target=${TARGET:-first}
+case $target in
+  first | leader | all) ;;
+  *) die "TARGET must be first, leader or all, not '$target'" ;;
+esac
 for v in clients value_size keys rounds port_base; do
   [[ ${!v} =~ ^[0-9]+$ ]] || die "${v^^} must be a whole number, not '${!v}'"
 done
@@ -176,7 +188,7 @@ fi
   echo "keel Linux benchmark, $(date -u '+%Y-%m-%d %H:%M UTC'), commit $commit"
   echo "machine: $cpu_model, $ncpu CPUs usable ($(join_cpus "${cpus[@]}")), kernel $kernel"
   echo "java: $java_version, node heap $heap"
-  echo "clients: $clients  value size: $value_size bytes  keys: $keys  warmup: $warmup  measured: $duration  rounds: $rounds"
+  echo "clients: $clients  value size: $value_size bytes  keys: $keys  warmup: $warmup  measured: $duration  rounds: $rounds  target: $target"
 } | tee "$out_txt"
 
 runs_json=()
@@ -233,6 +245,22 @@ for n in "${sizes[@]}"; do
       exit 1
     fi
 
+    # The endpoint list this round's clients get. With TARGET=leader the elected node goes first.
+    round_endpoints=$endpoints
+    spread=()
+    leader=$(grep -o '"leader":"n[0-9]"' <<<"$status" | head -1 | sed 's/.*"n/n/; s/"$//')
+    case $target in
+      leader)
+        [[ -n $leader ]] || die "no leader in the status: $status"
+        li=${leader#n}
+        round_endpoints="http://127.0.0.1:$((port_base + 100 + li))"
+        for ((i = 1; i <= n; i++)); do
+          ((i == li)) || round_endpoints+=",http://127.0.0.1:$((port_base + 100 + i))"
+        done
+        ;;
+      all) spread=(--spread) ;;
+    esac
+
     # Read the CPU sets back from the kernel, so the record shows where each process really ran.
     actual=()
     for p in "${pids[@]}"; do actual+=("$(affinity_of "$p")"); done
@@ -244,10 +272,11 @@ for n in "${sizes[@]}"; do
       for ((i = 1; i <= n; i++)); do
         echo "n$i on CPUs ${actual[$((i - 1))]}"
       done
-      echo "client on CPUs $(join_cpus "${client_set[@]}")"
-      taskset -c "$(join_cpus "${client_set[@]}")" java -jar "$jar" bench --endpoints "$endpoints" \
-        --clients "$clients" --keys "$keys" --value-size "$value_size" --workloads "$workloads" \
-        --warmup "$warmup" --duration "$duration" --json "$result" 2>&1 | grep -v '^Picked up'
+      echo "client on CPUs $(join_cpus "${client_set[@]}"), leader $leader, target $target"
+      taskset -c "$(join_cpus "${client_set[@]}")" java -jar "$jar" bench --endpoints "$round_endpoints" \
+        ${spread[@]+"${spread[@]}"} --clients "$clients" --keys "$keys" --value-size "$value_size" \
+        --workloads "$workloads" --warmup "$warmup" --duration "$duration" --json "$result" 2>&1 |
+        grep -v '^Picked up'
     } | tee -a "$out_txt"
     [[ -s $result ]] || {
       echo "the benchmark wrote no results" >&2
@@ -261,7 +290,7 @@ for n in "${sizes[@]}"; do
     for ((i = 1; i <= n; i++)); do
       node_json+="${node_json:+,}{\"id\":\"n$i\",\"cpus\":\"${actual[$((i - 1))]}\"}"
     done
-    runs_json+=("{\"nodes\":$n,\"round\":$round,\"shared_cpus\":$([[ $shared == yes ]] && echo true || echo false),\"node_cpus\":[$node_json],\"client_cpus\":\"$(join_cpus "${client_set[@]}")\",\"results\":$(cat "$result")}")
+    runs_json+=("{\"nodes\":$n,\"round\":$round,\"leader\":\"$leader\",\"shared_cpus\":$([[ $shared == yes ]] && echo true || echo false),\"node_cpus\":[$node_json],\"client_cpus\":\"$(join_cpus "${client_set[@]}")\",\"results\":$(cat "$result")}")
     stop_nodes
     rm -rf "$dir"
   done
@@ -271,8 +300,9 @@ done
   printf '{"date":"%s","commit":"%s","cpu_model":"%s","cpus":%d,"kernel":"%s","java":"%s",' \
     "$stamp" "$(json_text "$commit")" "$(json_text "$cpu_model")" "$ncpu" "$(json_text "$kernel")" \
     "$(json_text "$java_version")"
-  printf '"heap":"%s","clients":%d,"value_size":%d,"keys":%d,"warmup":"%s","duration":"%s","runs":[' \
-    "$(json_text "$heap")" "$clients" "$value_size" "$keys" "$(json_text "$warmup")" "$(json_text "$duration")"
+  printf '"heap":"%s","clients":%d,"value_size":%d,"keys":%d,"warmup":"%s","duration":"%s","target":"%s","runs":[' \
+    "$(json_text "$heap")" "$clients" "$value_size" "$keys" "$(json_text "$warmup")" "$(json_text "$duration")" \
+    "$target"
   join_runs() {
     local IFS=,
     echo "$*"

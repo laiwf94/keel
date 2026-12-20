@@ -191,6 +191,28 @@ class BenchCompareTest {
   }
 
   @Test
+  void filesWithoutATargetSentEveryClientToTheFirstNode() throws Exception {
+    // The stored baseline and older runs have no "target"; they ran as TARGET=first does.
+    String base = BenchCompare.baseline(threeRounds(), "b");
+    assertTrue(base.contains("\"target\": \"first\""), base);
+    byte[] baseBytes = base.getBytes(StandardCharsets.UTF_8);
+    byte[] first = doc(SETUP + ",\"target\":\"first\"", run(3, 1, result("write", 1000, 1, 1, 1)));
+    assertTrue(BenchCompare.compare(baseBytes, first, 5, false).setupDifferences().isEmpty());
+    for (String t : List.of("leader", "all")) {
+      byte[] other =
+          doc(SETUP + ",\"target\":\"" + t + "\"", run(3, 1, result("write", 1000, 1, 1, 1)));
+      BenchCompare.BadInput e =
+          assertThrows(
+              BenchCompare.BadInput.class, () -> BenchCompare.compare(baseBytes, other, 5, false));
+      assertTrue(
+          e.getMessage().contains("target first in the baseline, " + t + " now"), e.getMessage());
+      assertEquals(
+          List.of("target first in the baseline, " + t + " now"),
+          BenchCompare.compare(baseBytes, other, 5, true).setupDifferences());
+    }
+  }
+
+  @Test
   void refusesFilesThatAreNotValidMeasurements() {
     byte[] good = threeRounds();
     final class Case {

@@ -27,7 +27,22 @@ import java.util.TreeMap;
 public final class BenchCompare {
   /** The settings that must match for two runs to be comparable. */
   static final List<String> SETUP =
-      List.of("cpu_model", "cpus", "heap", "clients", "value_size", "keys", "warmup", "duration");
+      List.of(
+          "cpu_model",
+          "cpus",
+          "heap",
+          "clients",
+          "value_size",
+          "keys",
+          "warmup",
+          "duration",
+          "target");
+
+  /**
+   * Settings that files from before they existed leave out, with the value those files ran with.
+   * Runs from before {@code TARGET} all sent every client to the first node.
+   */
+  static final Map<String, Object> DEFAULTS = Map.of("target", "first");
 
   /** The metrics compared, in report order. Only ops/s is better when higher. */
   static final List<String> METRICS = List.of("ops_per_s", "p50_us", "p99_us", "p999_us");
@@ -140,7 +155,7 @@ public final class BenchCompare {
     Map<String, Object> doc = object(parsed, "the file");
     Map<String, Object> setup = new LinkedHashMap<>();
     for (String s : SETUP) {
-      Object v = doc.get(s);
+      Object v = doc.containsKey(s) ? doc.get(s) : DEFAULTS.get(s);
       if (v == null) {
         throw new BadInput("the file has no \"" + s + "\"");
       }

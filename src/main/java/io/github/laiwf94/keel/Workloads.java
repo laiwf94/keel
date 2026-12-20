@@ -177,11 +177,19 @@ final class Workloads {
     Duration measure = a.duration("duration", "10s");
     Optional<Path> json = a.get("json").map(Path::of);
     KeelClient.Options opts = Main.clientOptions(a, a.get("token"));
+    boolean spread = a.get("spread").isPresent();
     out.println(Bench.header());
     List<Bench.Result> results = new ArrayList<>();
     for (Bench.Workload w : workloads) {
       Bench.Result r =
-          Bench.run(() -> new KeelClient(opts), w, clients, keys, valueSize, warmup, measure);
+          Bench.run(
+              worker -> new KeelClient(spread ? Bench.spread(opts, worker) : opts),
+              w,
+              clients,
+              keys,
+              valueSize,
+              warmup,
+              measure);
       results.add(r);
       out.println(Bench.row(r));
     }

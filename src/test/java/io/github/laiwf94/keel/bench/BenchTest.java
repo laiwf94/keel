@@ -110,7 +110,7 @@ class BenchTest {
       List<Bench.Result> results =
           List.of(
               Bench.run(
-                  () -> new KeelClient(opts),
+                  w -> new KeelClient(opts),
                   Bench.Workload.WRITE,
                   4,
                   50,
@@ -118,7 +118,7 @@ class BenchTest {
                   Duration.ofMillis(200),
                   Duration.ofMillis(700)),
               Bench.run(
-                  () -> new KeelClient(opts),
+                  w -> new KeelClient(opts),
                   Bench.Workload.READ_LINEARIZABLE,
                   4,
                   50,
@@ -126,7 +126,7 @@ class BenchTest {
                   Duration.ofMillis(200),
                   Duration.ofMillis(700)),
               Bench.run(
-                  () -> new KeelClient(opts),
+                  w -> new KeelClient(opts),
                   Bench.Workload.READ_LEASE,
                   4,
                   50,
@@ -143,5 +143,110 @@ class BenchTest {
       assertTrue(table.startsWith("workload"), table);
       assertTrue(table.contains("read-lease"), table);
     }
+  }
+
+  @Test
+  void spreadStartsEachWorkerAtItsOwnEndpoint() {
+    List<URI> eps =
+        List.of(
+            URI.create("http://127.0.0.1:1"),
+            URI.create("http://127.0.0.1:2"),
+            URI.create("http://127.0.0.1:3"));
+    KeelClient.Options opts =
+        new KeelClient.Options(eps, Optional.of("t"), Duration.ofSeconds(2), Duration.ofSeconds(7));
+    for (int w = -4; w < 7; w++) {
+      KeelClient.Options s = Bench.spread(opts, w);
+      int first = Math.floorMod(w, 3);
+      assertEquals(
+          List.of(eps.get(first), eps.get((first + 1) % 3), eps.get((first + 2) % 3)),
+          s.endpoints(),
+          "worker " + w);
+      assertEquals(Optional.of("t"), s.token());
+      assertEquals(Duration.ofSeconds(2), s.requestTimeout());
+      assertEquals(Duration.ofSeconds(7), s.retryFor());
+      try (KeelClient k = new KeelClient(s)) {
+        assertEquals(eps.get(first), k.current());
+      }
+    }
+  }
+
+  /**
+   * Linearizable reads from workers spread over every node are served by every node: each one's
+   * {@code keel_reads_total} grows by a fair share of the reads, followers through ReadIndex
+   * forwarding, and none fails. Without the spread every read goes to the first endpoint.
+   */
+  @Test
+  void spreadWorkersReadFromEveryNode() throws Exception {
+    try (ClusterAccess c = new ClusterAccess(tmp, 3).startAll()) {
+      String leader = c.leaderId();
+      List<String> ids = c.ids().stream().sorted().toList();
+      List<URI> eps = new java.util.ArrayList<>();
+      eps.add(URI.create(c.url(leader)));
+      ids.stream().filter(id -> !id.equals(leader)).forEach(id -> eps.add(URI.create(c.url(id))));
+      KeelClient.Options opts =
+          new KeelClient.Options(
+              eps, Optional.empty(), Duration.ofSeconds(1), Duration.ofSeconds(5));
+
+      java.util.Map<String, Long> before = reads(c, ids);
+      Bench.Result leaderOnly =
+          Bench.run(
+              w -> new KeelClient(opts),
+              Bench.Workload.READ_LINEARIZABLE,
+              6,
+              50,
+              64,
+              Duration.ofMillis(200),
+              Duration.ofMillis(700));
+      java.util.Map<String, Long> middle = reads(c, ids);
+      assertEquals(0, leaderOnly.errors());
+      assertTrue(leaderOnly.ops() > 10, "leader-only did " + leaderOnly.ops());
+      assertTrue(middle.get(leader) - before.get(leader) >= leaderOnly.ops(), middle.toString());
+      if (c.leaderId().equals(leader)) {
+        for (String id : ids) {
+          if (!id.equals(leader)) {
+            assertEquals(before.get(id), middle.get(id), id + " served reads it was not sent");
+          }
+        }
+      }
+
+      Bench.Result spread =
+          Bench.run(
+              w -> new KeelClient(Bench.spread(opts, w)),
+              Bench.Workload.READ_LINEARIZABLE,
+              6,
+              50,
+              64,
+              Duration.ofMillis(200),
+              Duration.ofMillis(700));
+      java.util.Map<String, Long> after = reads(c, ids);
+      assertEquals(0, spread.errors());
+      assertTrue(spread.ops() > 10, "spread did " + spread.ops());
+      for (String id : ids) {
+        long served = after.get(id) - middle.get(id);
+        assertTrue(
+            served >= spread.ops() / 10,
+            id + " served " + served + " of " + spread.ops() + " reads: " + after);
+      }
+    }
+  }
+
+  private static java.util.Map<String, Long> reads(ClusterAccess c, List<String> ids)
+      throws Exception {
+    java.util.Map<String, Long> m = new java.util.TreeMap<>();
+    try (java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient()) {
+      for (String id : ids) {
+        String body =
+            http.send(
+                    java.net.http.HttpRequest.newBuilder(URI.create(c.url(id) + "/metrics"))
+                        .build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString())
+                .body();
+        java.util.regex.Matcher r =
+            java.util.regex.Pattern.compile("(?m)^keel_reads_total (\\d+)$").matcher(body);
+        assertTrue(r.find(), "keel_reads_total missing from " + body);
+        m.put(id, Long.parseLong(r.group(1)));
+      }
+    }
+    return m;
   }
 }

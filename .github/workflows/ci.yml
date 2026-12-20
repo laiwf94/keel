@@ -119,6 +119,30 @@ jobs:
             echo "a run with other settings must be refused (exit 2), not exit $code" >&2
             exit 1
           fi
+      # Follower reads: the same short run on five nodes with the clients spread over every node.
+      # It must finish without a failed request, and compare mode must refuse to set it against a
+      # run where every client went to the first node.
+      - name: Linux benchmark, five nodes, clients spread over every node
+        run: |
+          mkdir -p build/bench-first && mv bench/results/* build/bench-first/
+          DURATION=2s WARMUP=1s CLIENTS=5 TARGET=all WORKLOADS=read-linearizable bench/linux/run.sh 5
+          python3 - bench/results/linux-*.json <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["target"] == "all", doc["target"]
+          [run] = doc["runs"]
+          assert run["nodes"] == 5 and run["leader"].startswith("n"), run
+          [r] = run["results"]
+          assert r["workload"] == "read-linearizable" and r["ops"] > 0 and r["errors"] == 0, r
+          print("spread", r["ops_per_s"], "ops/s", r["p999_us"], "us p999")
+          PY
+          code=0
+          java -jar build/libs/keel-0.1.0.jar bench-compare build/ci-baseline.json \
+            bench/results/linux-*.json || code=$?
+          if [ "$code" != 2 ]; then
+            echo "a run with another target must be refused (exit 2), not exit $code" >&2
+            exit 1
+          fi
 
   audit:
     runs-on: ubuntu-latest

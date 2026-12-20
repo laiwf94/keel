@@ -298,6 +298,8 @@ docs/DESIGN.md explains the design, the reasons behind it, the failure modes and
 bench/run.sh local                                  # benchmark three local JVMs
 bench/linux/run.sh                                  # three and five nodes on fixed CPU sets (Linux)
 ROUNDS=3 bench/linux/run.sh --compare              # flag numbers >5% worse than bench/baseline.json
+TARGET=leader bench/linux/run.sh 5                 # every client on the leader: leader-only reads
+TARGET=all bench/linux/run.sh 5                    # clients spread over every node: follower reads
 ./gradlew linearizabilityBenchmark                  # time the linearizability checker
 ./gradlew logBenchmark                              # compaction pause and catch-up, 1 to 16 GiB
 ./gradlew largeTest                                 # a wiped follower's replacement catches up from 4 GiB
