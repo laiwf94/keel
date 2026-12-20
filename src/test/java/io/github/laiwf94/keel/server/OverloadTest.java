@@ -14,6 +14,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -32,10 +33,27 @@ class OverloadTest {
   void writesBeyondTheLimitGet503WithRetryAfterAndAreNotApplied() throws Exception {
     try (LocalCluster c = new LocalCluster(tmp, 3);
         HttpClient http = HttpClient.newHttpClient();
-        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        StallSampler stalls = new StallSampler()) {
       c.maxPendingWrites = 2;
       c.startAll();
       String leader = c.leaderId();
+      long term = c.servers.get(leader).loop().status().term();
+      // A refusal other than overload has so far meant a leader change (#94); the message says
+      // whether the JVM stalled for longer than an election timeout while the test ran.
+      Supplier<String> why =
+          () ->
+              "; leader "
+                  + leader
+                  + " in term "
+                  + term
+                  + " at the start; now "
+                  + TlsRotationTest.roles(c)
+                  + "; the longest JVM stall was "
+                  + stalls.longestMillis()
+                  + " ms, with "
+                  + stalls.stallsOver100ms()
+                  + " over 100 ms";
       List<String> applied = new ArrayList<>();
       List<String> shed = new ArrayList<>();
       for (int round = 0; round < 50 && shed.isEmpty(); round++) {
@@ -62,10 +80,11 @@ class OverloadTest {
             applied.add(key);
             continue;
           }
-          assertEquals(503, r.statusCode(), r.body());
-          assertEquals("1", r.headers().firstValue("Retry-After").orElse(""), r.body());
-          assertTrue(r.body().contains(NodeLoop.OVERLOADED), r.body());
-          assertTrue(r.body().contains("2 writes are waiting"), r.body());
+          Supplier<String> body = () -> r.body() + why.get();
+          assertEquals(503, r.statusCode(), body);
+          assertEquals("1", r.headers().firstValue("Retry-After").orElse(""), body);
+          assertTrue(r.body().contains(NodeLoop.OVERLOADED), body);
+          assertTrue(r.body().contains("2 writes are waiting"), body);
           shed.add(key);
         }
       }
