@@ -1,0 +1,24 @@
+{
+  "note": "Medians over 3 rounds of ROUNDS=3 bench/linux/run.sh on a 4-vCPU VM. The code is a647759 plus the compare mode, which changes no server code. Compare only runs with the same settings on the same kind of machine.",
+  "date": "20261220T025539Z",
+  "commit": "a647759+changes",
+  "kernel": "6.18.44-fc-v3140",
+  "java": "openjdk version 21.0.13.1 2026-11-17",
+  "cpu_model": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "cpus": 4,
+  "heap": "512m",
+  "clients": 16,
+  "value_size": 100,
+  "keys": 1000,
+  "warmup": "3s",
+  "duration": "15s",
+  "rounds": 3,
+  "medians": [
+    {"nodes":3,"workload":"read-lease","ops_per_s":14999,"p50_us":991,"p99_us":2911,"p999_us":5823},
+    {"nodes":3,"workload":"read-linearizable","ops_per_s":10629,"p50_us":1231,"p99_us":6847,"p999_us":9855},
+    {"nodes":3,"workload":"write","ops_per_s":3294,"p50_us":3871,"p99_us":16255,"p999_us":24319},
+    {"nodes":5,"workload":"read-lease","ops_per_s":15268,"p50_us":983,"p99_us":2783,"p999_us":5695},
+    {"nodes":5,"workload":"read-linearizable","ops_per_s":9166,"p50_us":1359,"p99_us":7039,"p999_us":11135},
+    {"nodes":5,"workload":"write","ops_per_s":3048,"p50_us":4287,"p99_us":17663,"p999_us":32511}
+  ]
+}

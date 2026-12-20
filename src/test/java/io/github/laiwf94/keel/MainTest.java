@@ -165,6 +165,62 @@ class MainTest {
   }
 
   @Test
+  void benchBaselineAndCompareCommands() throws Exception {
+    String setup =
+        "\"cpu_model\":\"Test CPU\",\"cpus\":4,\"heap\":\"512m\",\"clients\":16,"
+            + "\"value_size\":100,\"keys\":1000,\"warmup\":\"3s\",\"duration\":\"15s\"";
+    String result =
+        "{\"workload\":\"write\",\"errors\":0,\"ops_per_s\":%d,\"p50_us\":2000,"
+            + "\"p99_us\":9000,\"p999_us\":20000}";
+    Path before = tmp.resolve("before.json");
+    Path after = tmp.resolve("after.json");
+    Path other = tmp.resolve("other.json");
+    Path baseline = tmp.resolve("baseline.json");
+    Files.writeString(
+        before,
+        "{"
+            + setup
+            + ",\"runs\":[{\"nodes\":3,\"round\":1,\"results\":["
+            + result.formatted(1000)
+            + "]}]}");
+    Files.writeString(
+        after,
+        "{"
+            + setup
+            + ",\"runs\":[{\"nodes\":3,\"round\":1,\"results\":["
+            + result.formatted(900)
+            + "]}]}");
+    Files.writeString(other, Files.readString(after).replace("\"clients\":16", "\"clients\":4"));
+    Map<String, String> env = Map.of();
+
+    assertEquals(0, run(env, "bench-baseline", before.toString()));
+    assertTrue(out().contains("\"note\": \"Medians over the rounds of before.json"), out());
+    assertEquals(
+        0,
+        run(env, "bench-baseline", before.toString(), "--out", baseline.toString(), "--note", "n"));
+    assertTrue(Files.readString(baseline).contains("\"note\": \"n\""));
+    assertEquals(0, run(env, "bench-compare", baseline.toString(), before.toString()));
+    assertTrue(out().endsWith("no regression larger than 5.0%\n"), out());
+    assertEquals(1, run(env, "bench-compare", baseline.toString(), after.toString()));
+    assertTrue(out().contains("-10.0%  REGRESSION"), out());
+    assertEquals(
+        0, run(env, "bench-compare", baseline.toString(), after.toString(), "--threshold", "10"));
+    assertEquals(2, run(env, "bench-compare", baseline.toString(), other.toString()));
+    assertTrue(err().contains("clients 16 in the baseline, 4 now"), err());
+    assertEquals(
+        1, run(env, "bench-compare", baseline.toString(), other.toString(), "--ignore-setup"));
+    assertTrue(out().startsWith("setup differs: clients"), out());
+
+    assertEquals(1, run(env, "bench-baseline", baseline.toString()));
+    assertTrue(err().contains("already a baseline"), err());
+    assertEquals(1, run(env, "bench-baseline", tmp.resolve("missing.json").toString()));
+    assertEquals(2, run(env, "bench-baseline"));
+    assertEquals(2, run(env, "bench-compare", baseline.toString()));
+    assertEquals(
+        2, run(env, "bench-compare", baseline.toString(), before.toString(), "--threshold", "x"));
+  }
+
+  @Test
   void scanTxnWatchAndTtlCommands() throws Exception {
     try (ClusterAccess c = new ClusterAccess(tmp.resolve("c"), 3).startAll()) {
       c.leaderId();

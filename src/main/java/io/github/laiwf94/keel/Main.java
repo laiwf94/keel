@@ -66,6 +66,12 @@ public final class Main {
         verify                     read back every write recorded by load
         bench                      measure throughput and latency (--workloads write,read-linearizable,read-lease)
                                    (--clients, --keys, --value-size, --warmup, --duration, --json FILE)
+        bench-baseline <run.json>  the medians over the rounds of a bench/linux/run.sh run, as a
+                                   baseline (--out FILE, --note TEXT)
+        bench-compare <baseline.json> <run.json>
+                                   flag every number more than --threshold percent (5) worse than
+                                   the baseline; exit 1 if any is (--ignore-setup to compare runs
+                                   from another machine or with other settings)
 
       client options: --endpoints http://h:p,...  --token T  (or KEEL_ENDPOINTS, KEEL_TOKEN)
                       --tls-ca ca.crt  trust only this CA for https:// endpoints (KEEL_TLS_CA)
@@ -92,7 +98,7 @@ public final class Main {
         String a = argv[i];
         if (a.startsWith("--")) {
           String name = a.substring(2);
-          if (name.equals("join") || name.equals("keys-only")) {
+          if (name.equals("join") || name.equals("keys-only") || name.equals("ignore-setup")) {
             flags.put(name, "true");
             continue;
           }
@@ -159,6 +165,8 @@ public final class Main {
         case "load" -> Workloads.load(a, out);
         case "verify" -> Workloads.verify(a, out);
         case "bench" -> Workloads.bench(a, out);
+        case "bench-baseline" -> Workloads.benchBaseline(a, out);
+        case "bench-compare" -> Workloads.benchCompare(a, out, err);
         default -> throw new UsageException("unknown command " + argv[0]);
       };
     } catch (UsageException e) {

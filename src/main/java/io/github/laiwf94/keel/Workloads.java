@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel;
 
 import io.github.laiwf94.keel.bench.Bench;
+import io.github.laiwf94.keel.bench.BenchCompare;
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
 import java.io.BufferedWriter;
@@ -188,5 +189,61 @@ final class Workloads {
       Files.writeString(json.get(), Bench.json(results) + "\n", StandardCharsets.UTF_8);
     }
     return 0;
+  }
+
+  /** Writes the medians of a {@code bench/linux/run.sh} run as a baseline, to a file or stdout. */
+  static int benchBaseline(Main.Args a, PrintStream out) throws Main.UsageException, IOException {
+    if (a.positional.size() != 1) {
+      throw new Main.UsageException("bench-baseline needs one run file");
+    }
+    Path run = Path.of(a.positional.get(0));
+    String note =
+        a.get("note", "Medians over the rounds of " + run.getFileName() + ", by bench-baseline");
+    String baseline;
+    try {
+      baseline = BenchCompare.baseline(Files.readAllBytes(run), note);
+    } catch (BenchCompare.BadInput e) {
+      throw new IOException(run + ": " + e.getMessage(), e);
+    }
+    Optional<Path> dest = a.get("out").map(Path::of);
+    if (dest.isPresent()) {
+      Files.writeString(dest.get(), baseline, StandardCharsets.UTF_8);
+      out.println("baseline written to " + dest.get());
+    } else {
+      out.print(baseline);
+    }
+    return 0;
+  }
+
+  /**
+   * Compares a run against a baseline and prints every number with its change. Exits 1 if any
+   * number is worse by more than the threshold, and 2 if the runs cannot be compared.
+   */
+  static int benchCompare(Main.Args a, PrintStream out, PrintStream err)
+      throws Main.UsageException, IOException {
+    if (a.positional.size() != 2) {
+      throw new Main.UsageException("bench-compare needs a baseline file and a run file");
+    }
+    double threshold;
+    try {
+      threshold = Double.parseDouble(a.get("threshold", "5"));
+    } catch (NumberFormatException e) {
+      throw new Main.UsageException("--threshold must be a number of percent");
+    }
+    boolean ignoreSetup = a.get("ignore-setup").isPresent();
+    BenchCompare.Report report;
+    try {
+      report =
+          BenchCompare.compare(
+              Files.readAllBytes(Path.of(a.positional.get(0))),
+              Files.readAllBytes(Path.of(a.positional.get(1))),
+              threshold,
+              ignoreSetup);
+    } catch (BenchCompare.BadInput e) {
+      err.println("keel: " + e.getMessage());
+      return 2;
+    }
+    out.print(report.text());
+    return report.regressed() ? 1 : 0;
   }
 }

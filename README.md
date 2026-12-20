@@ -297,6 +297,7 @@ docs/DESIGN.md explains the design, the reasons behind it, the failure modes and
     -Dkeel.sim.seed=1234 -Dkeel.sim.shrink=true      # shrink a failing seed to its causes
 bench/run.sh local                                  # benchmark three local JVMs
 bench/linux/run.sh                                  # three and five nodes on fixed CPU sets (Linux)
+ROUNDS=3 bench/linux/run.sh --compare              # flag numbers >5% worse than bench/baseline.json
 ./gradlew linearizabilityBenchmark                  # time the linearizability checker
 ./gradlew logBenchmark                              # compaction pause and catch-up, 1 to 16 GiB
 ./gradlew largeTest                                 # a wiped follower's replacement catches up from 4 GiB

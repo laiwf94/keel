@@ -103,6 +103,22 @@ jobs:
                   assert 0 < r["p50_us"] <= r["p99_us"] <= r["p999_us"] <= r["max_us"], r
                   print(run["nodes"], r["workload"], r["ops_per_s"], "ops/s", r["p999_us"], "us p999")
           PY
+      # The compare mode end to end: a baseline made from this run, the run compared with it, and
+      # the stored baseline read back. A shared runner's numbers are never compared with
+      # bench/baseline.json, which comes from another machine.
+      - name: Baseline and compare mode
+        run: |
+          jar=build/libs/keel-0.1.0.jar
+          run=$(ls bench/results/linux-*.json)
+          java -jar "$jar" bench-baseline "$run" --out build/ci-baseline.json
+          java -jar "$jar" bench-compare build/ci-baseline.json "$run"
+          java -jar "$jar" bench-compare bench/baseline.json bench/baseline.json --threshold 0
+          code=0
+          java -jar "$jar" bench-compare bench/baseline.json "$run" || code=$?
+          if [ "$code" != 2 ]; then
+            echo "a run with other settings must be refused (exit 2), not exit $code" >&2
+            exit 1
+          fi
 
   audit:
     runs-on: ubuntu-latest

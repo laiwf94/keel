@@ -4,6 +4,11 @@
 #
 #   bench/linux/run.sh            a three-node and a five-node cluster
 #   bench/linux/run.sh 5          only five nodes; any list of sizes from 1 to 9 works
+#   bench/linux/run.sh --compare  then compare the medians with bench/baseline.json, print each
+#                                 number's change, and exit 1 if any is more than THRESHOLD
+#                                 percent worse (fewer ops/s or a higher latency)
+#   bench/linux/run.sh --save-baseline
+#                                 then write the medians over the rounds to bench/baseline.json
 #
 # Each cluster size runs ROUNDS times. Every round starts fresh JVMs on an empty data directory,
 # waits for a leader, runs the workloads one after another with one benchmark process, and stops
@@ -27,6 +32,12 @@
 #   HEAP         each node's -Xms and -Xmx (512m)
 #   DATA_DIR     where the nodes' data directories go (a new directory under $TMPDIR)
 #   PORT_BASE    node i listens on PORT_BASE+i for peers and PORT_BASE+100+i for clients (17300)
+#   BASELINE     the baseline --compare and --save-baseline use (bench/baseline.json)
+#   THRESHOLD    the change in percent that --compare tolerates (5)
+#
+# A baseline holds the machine and the settings it was measured with, and --compare refuses a run
+# whose machine or settings differ: run it with the same CLIENTS, DURATION, WARMUP and so on, on
+# the same kind of machine. Compare with ROUNDS=3 or more, since single rounds vary by more than 5%.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -39,7 +50,22 @@ die() {
 command -v taskset >/dev/null || die "taskset is missing (util-linux)"
 command -v java >/dev/null || die "java is missing; a JDK 21 is needed"
 
-sizes=("$@")
+mode=run
+sizes=()
+for arg in "$@"; do
+  case $arg in
+    --compare) mode=compare ;;
+    --save-baseline) mode=save ;;
+    -*) die "unknown option '$arg'" ;;
+    *) sizes+=("$arg") ;;
+  esac
+done
+baseline=${BASELINE:-bench/baseline.json}
+threshold=${THRESHOLD:-5}
+[[ $threshold =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "THRESHOLD must be a number of percent, not '$threshold'"
+if [[ $mode == compare && ! -f $baseline ]]; then
+  die "no baseline at $baseline; make one with --save-baseline"
+fi
 [[ ${#sizes[@]} -gt 0 ]] || sizes=(3 5)
 for n in "${sizes[@]}"; do
   [[ $n =~ ^[1-9]$ ]] || die "cluster sizes must be 1 to 9, not '$n'"
@@ -261,3 +287,19 @@ if ((failed)); then
   echo "some requests failed; a run with failed requests is not a valid measurement" >&2
   exit 1
 fi
+case $mode in
+  save)
+    java -jar "$jar" bench-baseline "$out_json" --out "$baseline" \
+      --note "Medians over $rounds rounds of bench/linux/run.sh at commit $commit on $cpu_model" \
+      2>&1 | grep -v '^Picked up'
+    ;;
+  compare)
+    echo
+    echo "== compared with $baseline, threshold $threshold%" | tee -a "$out_txt"
+    code=0
+    java -jar "$jar" bench-compare "$baseline" "$out_json" --threshold "$threshold" \
+      >"$data_root/keel-bench-compare.txt" 2>&1 || code=$?
+    grep -v '^Picked up' "$data_root/keel-bench-compare.txt" | tee -a "$out_txt"
+    exit "$code"
+    ;;
+esac

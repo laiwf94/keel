@@ -4,6 +4,22 @@
 
 `bench/linux/run.sh` runs on Linux only. It starts three-node and five-node clusters as separate JVMs, each node with `-Xms512m -Xmx512m`. Every node and the benchmark client run under `taskset` on CPU sets of their own: the client gets the last quarter of the CPUs, and the nodes share the rest out in blocks, in member order. The script reads each process's affinity back from the kernel and records it beside the numbers. Each round starts fresh JVMs on an empty data directory, and the script reports ops/s and p50, p99 and p999 latency per workload. It writes a table to `bench/results/linux-<time>.txt` and the same numbers, with the machine, commit and CPU sets, to a `.json` file next to it. `ROUNDS`, `CLIENTS`, `DURATION`, `WARMUP`, `VALUE_SIZE`, `KEYS`, `WORKLOADS`, `CLIENT_CPUS`, `NODE_CPUS`, `HEAP` and `DATA_DIR` change the defaults. The script exits with an error if any request failed. CI runs a two-second version on every push to keep it working. Its numbers come from a shared runner and are not recorded.
 
+### Baseline and compare mode
+
+`bench/baseline.json` holds the medians over three rounds of `ROUNDS=3 bench/linux/run.sh`, with the machine and settings they were measured with. Each metric's median is taken on its own, as in the tables below. `ROUNDS=3 bench/linux/run.sh --compare` runs the benchmark, takes the medians the same way, and prints every number beside the baseline with its change. It exits 1 if any number is more than `THRESHOLD` percent worse (5 by default). Worse means fewer ops/s, or a higher p50, p99 or p999 latency. It refuses, with exit 2, a run whose CPU model, CPU count, heap, clients, value size, keys, warmup or duration differ from the baseline's, because any of those moves every number by more than 5%. `--save-baseline` writes a new baseline from the run. The same two steps work on any run file: `keel bench-baseline <run.json> --out FILE` and `keel bench-compare <baseline.json> <run.json> [--threshold N] [--ignore-setup]`. CI makes a baseline from its short run, compares the run with it, reads `bench/baseline.json` back, and checks that its own run is refused against it.
+
+The stored baseline is from 2026-12-20, on the same kind of 4-vCPU Xeon VM as the run below (2.30 GHz, kernel 6.18, OpenJDK 21.0.13.1), at commit a647759 plus the compare mode, which changes no server code. Medians of three rounds:
+
+```
+                     ops/s            p50 ms          p99 ms          p999 ms
+workload         3 nodes 5 nodes  3 nodes 5 nodes  3 nodes 5 nodes  3 nodes 5 nodes
+write               3294    3048     3.87    4.29    16.26   17.66    24.32   32.51
+read-linearizable  10629    9166     1.23    1.36     6.85    7.04     9.86   11.14
+read-lease         14999   15268     0.99    0.98     2.91    2.78     5.82    5.70
+```
+
+A second `--compare` run straight after, on the same code and machine, flagged 3 of the 24 numbers: three-node write p999 +5.3%, five-node write p50 +6.0% and p999 +5.5%. Every other number was within 5% or better. Three-node writes were 24% faster than the baseline, and three-node linearizable reads 15% faster. With one shared disk, writes vary by more than 5% between runs of identical code on this VM: three-node write throughput ranged from 2,913 to 4,829 ops/s across the six rounds. So on a VM like this one, a flag means "rerun and look", not "regressed". Run `--compare` twice, and treat a number as a regression only if both runs flag it. A machine with a local NVMe disk and no neighbours would make the 5% threshold meaningful on its own.
+
 ### 2026-12-19, Linux x86_64, 4 vCPUs
 
 The machine is a 4-vCPU Xeon VM at 2.30 GHz on kernel 6.18, with OpenJDK 21.0.13.1. The code is commit 1ff9c92 plus the script. `ROUNDS=3 bench/linux/run.sh` used 16 clients and 100-byte values over 1,000 keys, with a 3 s warmup and 15 s measured. The client ran on CPU 3. In the three-node cluster, n1, n2 and n3 each had one CPU (0, 1 and 2). Four CPUs cannot give five nodes one each, so in the five-node cluster n4 shared CPU 0 with n1 and n5 shared CPU 1 with n2. The script marks such runs as shared. The table gives the median of the three rounds. No request failed.
