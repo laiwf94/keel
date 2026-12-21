@@ -118,9 +118,24 @@ public final class HttpApi implements AutoCloseable {
    */
   static final String NO_DELAY_PROPERTY = "sun.net.httpserver.nodelay";
 
+  /**
+   * The JDK server keeps at most this many idle keep-alive connections, 200 by default. When a
+   * response would leave one more idle, it closes that connection without saying so in the
+   * response, and a client that sends its next request on it gets no answer: for a write, an
+   * outcome it cannot know. A client with more than 200 requests in flight, such as four sessions
+   * with full windows, hit this whenever they went idle at once. Idle connections are still closed
+   * after the server's idle interval, so this bounds file descriptors, not their lifetime.
+   */
+  static final String MAX_IDLE_CONNECTIONS_PROPERTY = "sun.net.httpserver.maxIdleConnections";
+
+  static final int MAX_IDLE_CONNECTIONS = 16_384;
+
   static {
     if (System.getProperty(NO_DELAY_PROPERTY) == null) {
       System.setProperty(NO_DELAY_PROPERTY, "true");
+    }
+    if (System.getProperty(MAX_IDLE_CONNECTIONS_PROPERTY) == null) {
+      System.setProperty(MAX_IDLE_CONNECTIONS_PROPERTY, String.valueOf(MAX_IDLE_CONNECTIONS));
     }
   }
 
