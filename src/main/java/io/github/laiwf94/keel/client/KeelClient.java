@@ -11,14 +11,19 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
@@ -127,6 +132,8 @@ public final class KeelClient implements AutoCloseable {
   private long clientId;
   private long seq;
   private final ExecutorService async = Executors.newVirtualThreadPerTaskExecutor();
+  // Every attempt's outcome by HTTP status, 0 for an attempt that got no response.
+  private final ConcurrentHashMap<Integer, LongAdder> responses = new ConcurrentHashMap<>();
 
   public KeelClient(Options opts) {
     this.opts = opts;
@@ -185,6 +192,24 @@ public final class KeelClient implements AutoCloseable {
     } finally {
       session.unlock();
     }
+  }
+
+  /**
+   * How many responses of each HTTP status this client has received since it was made, counting
+   * every attempt, retries and redirects included; status 0 counts attempts that got no response
+   * because they timed out or the connection failed. It shows what a caller's successful calls hid,
+   * such as how often an overloaded node asked the client to wait. Watch streams are not counted.
+   */
+  public SortedMap<Integer, Long> responses() {
+    SortedMap<Integer, Long> out = new TreeMap<>();
+    for (Map.Entry<Integer, LongAdder> e : responses.entrySet()) {
+      out.put(e.getKey(), e.getValue().sum());
+    }
+    return out;
+  }
+
+  private void count(int status) {
+    responses.computeIfAbsent(status, k -> new LongAdder()).increment();
   }
 
   /** Writes in flight on this client's session now. */
@@ -511,11 +536,13 @@ public final class KeelClient implements AutoCloseable {
       try {
         r = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
       } catch (HttpTimeoutException e) {
+        count(0);
         lastError = "timed out talking to " + at;
         unknown |= !"GET".equals(method);
         rotate(at);
         continue;
       } catch (IOException e) {
+        count(0);
         lastError = "cannot reach " + at + ": " + e.getMessage();
         // The request may have reached the server before the connection broke.
         unknown |= !"GET".equals(method);
@@ -525,6 +552,7 @@ public final class KeelClient implements AutoCloseable {
         continue;
       }
       int s = r.statusCode();
+      count(s);
       lastStatus = s;
       if (s == 200 || s == 201 || (alsoOk != 0 && s == alsoOk)) {
         return r;

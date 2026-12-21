@@ -164,6 +164,7 @@ class KeelClientPipelineTest {
       long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
       assertTrue(ms >= 2_000, "waited a second after each 503, took " + ms + " ms");
       assertEquals(3, attempts.get());
+      assertEquals(Map.of(503, 2L, 200, 1L), k.responses(), "the client counts what it hid");
       assertEquals(URI.create("http://127.0.0.1:" + fake.getAddress().getPort()), k.current());
     }
   }
@@ -180,6 +181,29 @@ class KeelClientPipelineTest {
       assertFalse(e.outcomeUnknown(), "a shed write was never proposed");
       assertTrue(ms < 4_000, "the pause stops at the deadline, took " + ms + " ms");
       assertTrue(attempts.get() <= 3, "about one attempt a second: " + attempts.get());
+    }
+  }
+
+  /** An attempt that gets no response at all is counted under status 0. */
+  @Test
+  void attemptsWithoutAResponseAreCountedAsZero() throws Exception {
+    int closed;
+    try (java.net.ServerSocket s =
+        new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      closed = s.getLocalPort();
+    }
+    try (KeelClient k =
+        new KeelClient(
+            new KeelClient.Options(
+                List.of(URI.create("http://127.0.0.1:" + closed)),
+                Optional.empty(),
+                Duration.ofSeconds(1),
+                Duration.ofMillis(300)))) {
+      assertTrue(k.responses().isEmpty());
+      assertThrows(KeelException.class, () -> k.get("k", "linearizable"));
+      Map<Integer, Long> seen = k.responses();
+      assertEquals(java.util.Set.of(0), seen.keySet(), seen.toString());
+      assertTrue(seen.get(0) >= 2, "it retried until its deadline: " + seen);
     }
   }
 
