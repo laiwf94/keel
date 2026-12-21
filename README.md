@@ -300,6 +300,7 @@ bench/linux/run.sh                                  # three and five nodes on fi
 ROUNDS=3 bench/linux/run.sh --compare              # flag numbers >5% worse than bench/baseline.json
 TARGET=leader bench/linux/run.sh 5                 # every client on the leader: leader-only reads
 TARGET=all bench/linux/run.sh 5                    # clients spread over every node: follower reads
+sudo NODE_CPU_QUOTA=0.3 CLIENT_CPUS=2 WARMUP=20s TARGET=all bench/linux/run.sh 5  # nodes capped like small machines
 ./gradlew linearizabilityBenchmark                  # time the linearizability checker
 ./gradlew logBenchmark                              # compaction pause and catch-up, 1 to 16 GiB
 ./gradlew largeTest                                 # a wiped follower's replacement catches up from 4 GiB

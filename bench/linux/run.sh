@@ -21,6 +21,15 @@
 # nodes need, the blocks wrap around and the nodes share CPUs; the output says so, because such a
 # run measures CPU contention as much as keel.
 #
+# CPU quotas. NODE_CPU_QUOTA caps every node at that many CPUs of time (0.5 is half a CPU),
+# counted over 10 ms periods, each node in a cgroup of its own on top of its CPU set. A node then
+# cannot borrow CPU time its neighbours leave idle, so a run on one machine behaves like nodes on
+# separate small machines: the way to measure what follower reads add when there are fewer CPUs
+# than nodes. It needs a writable cgroup v1 cpu hierarchy (/sys/fs/cgroup/cpu) or cgroup v2 with
+# the cpu controller at /sys/fs/cgroup, which in practice means running as root. The JVM sizes
+# itself to its quota: below 2 CPUs it uses the Serial collector, the same for every node. Every
+# round prints the CPU time each node used and, with a quota, the time the quota held it back.
+#
 # Settings, from the environment:
 #   CLIENTS      concurrent clients, each sending its next request when the last one is answered (16)
 #   WORKLOADS    write,read-linearizable,read-lease (all three)
@@ -29,6 +38,7 @@
 #   ROUNDS       runs per cluster size (1)
 #   CLIENT_CPUS  CPUs for the benchmark client (a quarter of the CPUs, at least 1)
 #   NODE_CPUS    CPUs per node (what is left divided by the number of nodes, at least 1)
+#   NODE_CPU_QUOTA  CPUs of time per node, through a cgroup (none: no cap)
 #   HEAP         each node's -Xms and -Xmx (512m)
 #   DATA_DIR     where the nodes' data directories go (a new directory under $TMPDIR)
 #   PORT_BASE    node i listens on PORT_BASE+i for peers and PORT_BASE+100+i for clients (17300)
@@ -92,6 +102,19 @@ case $target in
   first | leader | all) ;;
   *) die "TARGET must be first, leader or all, not '$target'" ;;
 esac
+quota=${NODE_CPU_QUOTA:-none}
+quota_us=0
+# The quota is counted over 10 ms periods. A node that spends its quota early in a period waits
+# for the next, so the kernel's default of 100 ms would add up to 100 ms to a request's latency.
+period_us=10000
+if [[ $quota != none ]]; then
+  [[ $quota =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "NODE_CPU_QUOTA must be a number of CPUs, not '$quota'"
+  # cgroups give a quota of CPU time in microseconds per period.
+  quota_us=$(awk -v q="$quota" -v p="$period_us" 'BEGIN { printf "%d", q * p }')
+  ((quota_us >= 1000)) || die "NODE_CPU_QUOTA must be at least 0.1 CPUs, not '$quota'"
+  ((quota_us <= 1024 * period_us)) || die "NODE_CPU_QUOTA must be at most 1024 CPUs, not '$quota'"
+  quota=$(awk -v q="$quota" 'BEGIN { printf "%g", q }') # 0.50 and 0.5 are the same setting
+fi
 for v in clients value_size keys rounds port_base; do
   [[ ${!v} =~ ^[0-9]+$ ]] || die "${v^^} must be a whole number, not '${!v}'"
 done
@@ -150,12 +173,87 @@ if [[ -z $data_root ]]; then
   own_data=1
 fi
 pids=()
+groups=()
+
+# Where the per-node cgroups go, and the kind of hierarchy: v1 has its own cpu mount, v2 one tree.
+cg_root=""
+cg_kind=""
+if ((quota_us)); then
+  if [[ -e /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]]; then
+    cg_root=/sys/fs/cgroup/cpu
+    cg_kind=v1
+  elif [[ -e /sys/fs/cgroup/cgroup.controllers ]]; then
+    grep -qw cpu /sys/fs/cgroup/cgroup.controllers ||
+      die "NODE_CPU_QUOTA needs the cgroup v2 cpu controller, which this kernel does not offer"
+    cg_root=/sys/fs/cgroup
+    cg_kind=v2
+  else
+    die "NODE_CPU_QUOTA needs a cgroup cpu hierarchy at /sys/fs/cgroup/cpu (v1) or /sys/fs/cgroup (v2)"
+  fi
+  [[ -w $cg_root ]] || die "NODE_CPU_QUOTA needs to create cgroups in $cg_root; run as root"
+  if [[ $cg_kind == v2 ]] && ! grep -qw cpu "$cg_root/cgroup.subtree_control"; then
+    echo +cpu >"$cg_root/cgroup.subtree_control" ||
+      die "could not enable the cpu controller in $cg_root/cgroup.subtree_control"
+  fi
+fi
+
+# Milliseconds of CPU a process has used, user and system, from /proc.
+cpu_ms_of() {
+  local fields
+  read -r -a fields < <(sed 's/^.*) //' "/proc/$1/stat")
+  # After the command, field 12 is utime and 13 stime, in clock ticks.
+  awk -v u="${fields[11]}" -v s="${fields[12]}" -v hz="$(getconf CLK_TCK)" 'BEGIN { printf "%d", (u + s) * 1000 / hz }'
+}
+
+# Milliseconds as seconds with one decimal, for the table.
+seconds() {
+  awk -v ms="$1" 'BEGIN { printf "%.1f", ms / 1000 }'
+}
+
+# Makes a cgroup that caps its processes at the quota and prints its path.
+make_group() {
+  local g=$cg_root/keel-bench-$$-$1
+  mkdir "$g" || die "could not create the cgroup $g"
+  if [[ $cg_kind == v1 ]]; then
+    echo "$period_us" >"$g/cpu.cfs_period_us"
+    echo "$quota_us" >"$g/cpu.cfs_quota_us"
+  else
+    echo "$quota_us $period_us" >"$g/cpu.max"
+  fi
+  echo "$g"
+}
+
+# The quota a cgroup actually has, in CPUs, as the kernel reports it.
+quota_of() {
+  local q p
+  if [[ $cg_kind == v1 ]]; then
+    q=$(cat "$1/cpu.cfs_quota_us")
+    p=$(cat "$1/cpu.cfs_period_us")
+  else
+    read -r q p <"$1/cpu.max"
+  fi
+  awk -v q="$q" -v p="$p" 'BEGIN { printf "%g", q / p }'
+}
+
+# How long a cgroup's processes were held back by the quota, in milliseconds.
+throttled_ms_of() {
+  local t
+  if [[ $cg_kind == v1 ]]; then
+    t=$(sed -n 's/^throttled_time //p' "$1/cpu.stat") # nanoseconds
+    awk -v t="${t:-0}" 'BEGIN { printf "%d", t / 1e6 }'
+  else
+    t=$(sed -n 's/^throttled_usec //p' "$1/cpu.stat")
+    awk -v t="${t:-0}" 'BEGIN { printf "%d", t / 1e3 }'
+  fi
+}
 
 stop_nodes() {
-  local p
+  local p g
   for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || true; done
   for p in ${pids[@]+"${pids[@]}"}; do wait "$p" 2>/dev/null || true; done
   pids=()
+  for g in ${groups[@]+"${groups[@]}"}; do rmdir "$g" 2>/dev/null || true; done
+  groups=()
 }
 
 cleanup() {
@@ -173,7 +271,11 @@ json_text() {
   tr -d '"\\\000-\037' <<<"$1"
 }
 
-./gradlew -q jar
+# Build the jar unless it is newer than every input, so a run as another user (root, for
+# NODE_CPU_QUOTA) can use the jar its own user built.
+if [[ ! -f $jar || -n $(find src build.gradle.kts settings.gradle.kts gradle.lockfile -newer "$jar" -print -quit) ]]; then
+  ./gradlew -q jar
+fi
 
 cpu_model=$(sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo | head -1)
 [[ -n $cpu_model ]] || cpu_model=$(uname -m)
@@ -189,6 +291,9 @@ fi
   echo "machine: $cpu_model, $ncpu CPUs usable ($(join_cpus "${cpus[@]}")), kernel $kernel"
   echo "java: $java_version, node heap $heap"
   echo "clients: $clients  value size: $value_size bytes  keys: $keys  warmup: $warmup  measured: $duration  rounds: $rounds  target: $target"
+  if ((quota_us)); then
+    echo "node CPU quota: $quota CPUs each, through cgroup $cg_kind"
+  fi
 } | tee "$out_txt"
 
 runs_json=()
@@ -222,10 +327,19 @@ for n in "${sizes[@]}"; do
       done
       set_i=$(join_cpus "${block[@]}")
       sets+=("$set_i")
-      taskset -c "$set_i" java "-Xms$heap" "-Xmx$heap" -jar "$jar" server --id "n$i" \
-        --members "$members" --secret "$secret" \
-        --peer-bind "127.0.0.1:$((port_base + i))" --http-bind "127.0.0.1:$((port_base + 100 + i))" \
-        --data "$dir/n$i" --log-level warn >"$dir/n$i.log" 2>&1 &
+      node_cmd=(taskset -c "$set_i" java "-Xms$heap" "-Xmx$heap" -jar "$jar" server --id "n$i"
+        --members "$members" --secret "$secret"
+        --peer-bind "127.0.0.1:$((port_base + i))" --http-bind "127.0.0.1:$((port_base + 100 + i))"
+        --data "$dir/n$i" --log-level warn)
+      if ((quota_us)); then
+        group=$(make_group "n$i")
+        groups+=("$group")
+        # The shell joins the cgroup before exec, so the JVM starts inside it and sees its quota.
+        sh -c 'echo $$ >"$1/cgroup.procs" && shift && exec "$@"' sh "$group" "${node_cmd[@]}" \
+          >"$dir/n$i.log" 2>&1 &
+      else
+        "${node_cmd[@]}" >"$dir/n$i.log" 2>&1 &
+      fi
       pids+=($!)
     done
 
@@ -264,13 +378,27 @@ for n in "${sizes[@]}"; do
     # Read the CPU sets back from the kernel, so the record shows where each process really ran.
     actual=()
     for p in "${pids[@]}"; do actual+=("$(affinity_of "$p")"); done
+    quotas=()
+    for ((i = 1; i <= n; i++)); do
+      if ((quota_us)); then
+        grep -qx "${pids[$((i - 1))]}" "${groups[$((i - 1))]}/cgroup.procs" ||
+          die "n$i is not in its cgroup ${groups[$((i - 1))]}"
+        quotas+=("$(quota_of "${groups[$((i - 1))]}")")
+      else
+        quotas+=(none)
+      fi
+    done
 
     result=$dir/result.json
     {
       echo
       echo "== $n nodes, round $round of $rounds, CPU sets shared: $shared"
       for ((i = 1; i <= n; i++)); do
-        echo "n$i on CPUs ${actual[$((i - 1))]}"
+        if ((quota_us)); then
+          echo "n$i on CPUs ${actual[$((i - 1))]}, capped at ${quotas[$((i - 1))]} CPUs"
+        else
+          echo "n$i on CPUs ${actual[$((i - 1))]}"
+        fi
       done
       echo "client on CPUs $(join_cpus "${client_set[@]}"), leader $leader, target $target"
       taskset -c "$(join_cpus "${client_set[@]}")" java -jar "$jar" bench --endpoints "$round_endpoints" \
@@ -286,10 +414,26 @@ for n in "${sizes[@]}"; do
       failed=1
     fi
 
+    # The CPU time each node used and, with a quota, the time the quota held it back. The JSON
+    # has whole milliseconds and the quota as text, since keel's JSON reader takes only integers.
     node_json=""
+    used=()
+    throttled=()
     for ((i = 1; i <= n; i++)); do
-      node_json+="${node_json:+,}{\"id\":\"n$i\",\"cpus\":\"${actual[$((i - 1))]}\"}"
+      cpu_ms=$(cpu_ms_of "${pids[$((i - 1))]}")
+      used+=("n$i $(seconds "$cpu_ms")s")
+      extra=",\"cpu_ms\":$cpu_ms"
+      if ((quota_us)); then
+        held_ms=$(throttled_ms_of "${groups[$((i - 1))]}")
+        throttled+=("n$i $(seconds "$held_ms")s")
+        extra+=",\"cpu_quota\":\"${quotas[$((i - 1))]}\",\"throttled_ms\":$held_ms"
+      fi
+      node_json+="${node_json:+,}{\"id\":\"n$i\",\"cpus\":\"${actual[$((i - 1))]}\"$extra}"
     done
+    echo "CPU time used: ${used[*]}" | tee -a "$out_txt"
+    if ((quota_us)); then
+      echo "time held back by the quota: ${throttled[*]}" | tee -a "$out_txt"
+    fi
     runs_json+=("{\"nodes\":$n,\"round\":$round,\"leader\":\"$leader\",\"shared_cpus\":$([[ $shared == yes ]] && echo true || echo false),\"node_cpus\":[$node_json],\"client_cpus\":\"$(join_cpus "${client_set[@]}")\",\"results\":$(cat "$result")}")
     stop_nodes
     rm -rf "$dir"
@@ -300,9 +444,10 @@ done
   printf '{"date":"%s","commit":"%s","cpu_model":"%s","cpus":%d,"kernel":"%s","java":"%s",' \
     "$stamp" "$(json_text "$commit")" "$(json_text "$cpu_model")" "$ncpu" "$(json_text "$kernel")" \
     "$(json_text "$java_version")"
-  printf '"heap":"%s","clients":%d,"value_size":%d,"keys":%d,"warmup":"%s","duration":"%s","target":"%s","runs":[' \
+  printf '"heap":"%s","clients":%d,"value_size":%d,"keys":%d,"warmup":"%s","duration":"%s","target":"%s",' \
     "$(json_text "$heap")" "$clients" "$value_size" "$keys" "$(json_text "$warmup")" "$(json_text "$duration")" \
     "$target"
+  printf '"node_cpu_quota":"%s","runs":[' "$quota"
   join_runs() {
     local IFS=,
     echo "$*"

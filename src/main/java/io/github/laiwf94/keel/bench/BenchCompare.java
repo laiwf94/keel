@@ -36,13 +36,15 @@ public final class BenchCompare {
           "keys",
           "warmup",
           "duration",
-          "target");
+          "target",
+          "node_cpu_quota");
 
   /**
    * Settings that files from before they existed leave out, with the value those files ran with.
-   * Runs from before {@code TARGET} all sent every client to the first node.
+   * Runs from before {@code TARGET} all sent every client to the first node, and runs from before
+   * {@code NODE_CPU_QUOTA} put no cap on a node's CPU time.
    */
-  static final Map<String, Object> DEFAULTS = Map.of("target", "first");
+  static final Map<String, Object> DEFAULTS = Map.of("target", "first", "node_cpu_quota", "none");
 
   /** The metrics compared, in report order. Only ops/s is better when higher. */
   static final List<String> METRICS = List.of("ops_per_s", "p50_us", "p99_us", "p999_us");

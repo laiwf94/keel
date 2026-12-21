@@ -2,11 +2,11 @@
 
 ## Three and five nodes on fixed CPU sets
 
-`bench/linux/run.sh` runs on Linux only. It starts three-node and five-node clusters as separate JVMs, each node with `-Xms512m -Xmx512m`. Every node and the benchmark client run under `taskset` on CPU sets of their own: the client gets the last quarter of the CPUs, and the nodes share the rest out in blocks, in member order. The script reads each process's affinity back from the kernel and records it beside the numbers. Each round starts fresh JVMs on an empty data directory, and the script reports ops/s and p50, p99 and p999 latency per workload. It writes a table to `bench/results/linux-<time>.txt` and the same numbers, with the machine, commit and CPU sets, to a `.json` file next to it. `ROUNDS`, `CLIENTS`, `DURATION`, `WARMUP`, `VALUE_SIZE`, `KEYS`, `WORKLOADS`, `CLIENT_CPUS`, `NODE_CPUS`, `HEAP`, `DATA_DIR` and `TARGET` change the defaults. `TARGET` picks the nodes the clients send to. `first`, the default, starts every client at n1. `leader` starts every client at the node that won the election, so the leader serves every read. `all` starts client *i* at node *i* modulo the cluster size (`keel bench --spread`), so each follower serves its share of linearizable reads through ReadIndex forwarding. Writes and lease reads sent to a follower are still redirected to the leader. The run file records the target and each round's leader, and compare mode refuses to compare runs with different targets. Files from before `TARGET` count as `first`. The script exits with an error if any request failed. CI runs a two-second version on every push to keep it working. Its numbers come from a shared runner and are not recorded.
+`bench/linux/run.sh` runs on Linux only. It starts three-node and five-node clusters as separate JVMs, each node with `-Xms512m -Xmx512m`. Every node and the benchmark client run under `taskset` on CPU sets of their own: the client gets the last quarter of the CPUs, and the nodes share the rest out in blocks, in member order. The script reads each process's affinity back from the kernel and records it beside the numbers. Each round starts fresh JVMs on an empty data directory, and the script reports ops/s and p50, p99 and p999 latency per workload. It writes a table to `bench/results/linux-<time>.txt` and the same numbers, with the machine, commit and CPU sets, to a `.json` file next to it. `ROUNDS`, `CLIENTS`, `DURATION`, `WARMUP`, `VALUE_SIZE`, `KEYS`, `WORKLOADS`, `CLIENT_CPUS`, `NODE_CPUS`, `NODE_CPU_QUOTA`, `HEAP`, `DATA_DIR` and `TARGET` change the defaults. `NODE_CPU_QUOTA` caps each node at a share of a CPU through a cgroup of its own, counted over 10 ms periods, so that nodes sharing a few CPUs behave like nodes on separate small machines. It needs root, and each round then also prints how long the quota held each node back. Every round prints the CPU time each node used. `TARGET` picks the nodes the clients send to. `first`, the default, starts every client at n1. `leader` starts every client at the node that won the election, so the leader serves every read. `all` starts client *i* at node *i* modulo the cluster size (`keel bench --spread`), so each follower serves its share of linearizable reads through ReadIndex forwarding. Writes and lease reads sent to a follower are still redirected to the leader. The run file records the target and each round's leader, and compare mode refuses to compare runs with different targets. Files from before `TARGET` count as `first`. The script exits with an error if any request failed. CI runs a two-second version on every push to keep it working. Its numbers come from a shared runner and are not recorded.
 
 ### Baseline and compare mode
 
-`bench/baseline.json` holds the medians over three rounds of `ROUNDS=3 bench/linux/run.sh`, with the machine and settings they were measured with. Each metric's median is taken on its own, as in the tables below. `ROUNDS=3 bench/linux/run.sh --compare` runs the benchmark, takes the medians the same way, and prints every number beside the baseline with its change. It exits 1 if any number is more than `THRESHOLD` percent worse (5 by default). Worse means fewer ops/s, or a higher p50, p99 or p999 latency. It refuses, with exit 2, a run whose CPU model, CPU count, heap, clients, value size, keys, warmup or duration differ from the baseline's, because any of those moves every number by more than 5%. `--save-baseline` writes a new baseline from the run. The same two steps work on any run file: `keel bench-baseline <run.json> --out FILE` and `keel bench-compare <baseline.json> <run.json> [--threshold N] [--ignore-setup]`. CI makes a baseline from its short run, compares the run with it, reads `bench/baseline.json` back, and checks that its own run is refused against it.
+`bench/baseline.json` holds the medians over three rounds of `ROUNDS=3 bench/linux/run.sh`, with the machine and settings they were measured with. Each metric's median is taken on its own, as in the tables below. `ROUNDS=3 bench/linux/run.sh --compare` runs the benchmark, takes the medians the same way, and prints every number beside the baseline with its change. It exits 1 if any number is more than `THRESHOLD` percent worse (5 by default). Worse means fewer ops/s, or a higher p50, p99 or p999 latency. It refuses, with exit 2, a run whose CPU model, CPU count, heap, clients, value size, keys, warmup, duration, target or node CPU quota differ from the baseline's, because any of those moves every number by more than 5%. `--save-baseline` writes a new baseline from the run. The same two steps work on any run file: `keel bench-baseline <run.json> --out FILE` and `keel bench-compare <baseline.json> <run.json> [--threshold N] [--ignore-setup]`. CI makes a baseline from its short run, compares the run with it, reads `bench/baseline.json` back, and checks that its own run is refused against it.
 
 The stored baseline is from 2026-12-20, on the same kind of 4-vCPU Xeon VM as the run below (2.30 GHz, kernel 6.18, OpenJDK 21.0.13.1), at commit a647759 plus the compare mode, which changes no server code. Medians of three rounds:
 
@@ -19,6 +19,44 @@ read-lease         14999   15268     0.99    0.98     2.91    2.78     5.82    5
 ```
 
 A second `--compare` run straight after, on the same code and machine, flagged 3 of the 24 numbers: three-node write p999 +5.3%, five-node write p50 +6.0% and p999 +5.5%. Every other number was within 5% or better. Three-node writes were 24% faster than the baseline, and three-node linearizable reads 15% faster. With one shared disk, writes vary by more than 5% between runs of identical code on this VM: three-node write throughput ranged from 2,913 to 4,829 ops/s across the six rounds. So on a VM like this one, a flag means "rerun and look", not "regressed". Run `--compare` twice, and treat a number as a regression only if both runs flag it. A machine with a local NVMe disk and no neighbours would make the 5% threshold meaningful on its own.
+
+### 2026-12-21, five nodes capped at 0.3 CPU each: follower reads add 74% read capacity
+
+The run on 2026-12-20 below could not show what follower reads add. On a 4-vCPU VM the nodes share CPUs, and the client ran out of CPU first. This run caps each node instead. `NODE_CPU_QUOTA=0.3` puts every node in a cgroup of its own with 0.3 CPU of time, so the leader cannot use CPU its followers leave idle, as on five separate small machines. The nodes can use 1.5 CPUs in all, and the client gets two whole CPUs, so the client has CPU to spare.
+
+Setup:
+- The machine is the 4-vCPU Xeon VM of the baseline (2.30 GHz, kernel 6.18, OpenJDK 21.0.13.1).
+- The code is 5c6fe30 plus the quota option, which changes no server code.
+- Each case is `sudo NODE_CPU_QUOTA=0.3 CLIENT_CPUS=2 CLIENTS=64 WARMUP=20s DURATION=20s ROUNDS=3 WORKLOADS=read-linearizable,read-lease bench/linux/run.sh 5`, with `TARGET=leader` or `TARGET=all`.
+- Values are 100 bytes over 1,000 keys.
+- n1, n3 and n5 ran on CPU 0, and n2 and n4 on CPU 1. Those 2 CPUs cover the 1.5 the quotas allow. The client ran on CPUs 2 and 3.
+- The warmup is 20 s because at 0.3 CPU the JIT takes that long to compile the hot paths. A 3 s warmup measures mostly interpreted code: 6 s runs gave about 2,200 reads/s with either target.
+
+The table gives the median of three rounds. No request failed.
+
+```
+                               ops/s                  p50 ms        p99 ms        p999 ms
+workload            leader     all   all/leader    leader  all    leader  all    leader  all
+read-linearizable     6182   10769     1.74x         9.98  5.31    29.18 21.25    39.94 37.38
+read-lease            8004    7971     1.00x         8.83  8.83    18.18 18.94    21.25 27.39
+```
+
+Each round's linearizable reads/s: 6351, 6182 and 5439 leader-only; 10769, 11126 and 9891 spread.
+
+CPU time each node used over a round, which runs both workloads for 40 s each:
+
+```
+                 leader   each follower   time the quota held the leader back
+TARGET=leader    ~27.5 s      ~3.6 s             57-59 s
+TARGET=all       ~27.7 s     10.6-11.8 s         44-55 s
+```
+
+What the numbers say:
+
+- **Follower reads add read capacity when the leader's CPU is the limit.** Leader-only, the leader spends its whole quota while each follower uses about 3.6 s, for heartbeats and the JVM. Spread, each follower uses about 11 s serving its share, and linearizable reads go from 6,182 to 10,769 per second, 1.74 times as many. p50 roughly halves, from 10.0 ms to 5.3 ms.
+- **The leader is still the limit when spread.** It serves a fifth of the clients itself, confirms every follower's batches with heartbeat rounds, and still spends its whole quota. Over 6 s of a spread run, the cluster sent 3.0 peer messages per read, because the leader starts a heartbeat round for almost every forwarded batch. A trial that keeps one read round in flight cut that to 0.8 and added 7%. It is tracked separately, because it changes the timing of every simulated run.
+- **Lease reads gain nothing,** as expected. Only the leader holds a lease, so a lease read sent to a follower is redirected, and the client then stays on the leader.
+- **The lease-read tail is longer in the spread runs.** p999 was 26.9 to 27.9 ms in every spread round, against 20.7 to 22.3 ms leader-only, though every client ends up on the leader in both. Each spread client is redirected once at the start of the workload, which does not explain a difference that lasts the whole run. The cause is not yet known.
 
 ### 2026-12-20, five nodes: leader-only reads against follower reads
 
@@ -58,7 +96,7 @@ What the numbers say:
 - **A follower read costs more CPU in total than a leader read.** The same number of reads used about 2.6 node CPUs spread against about 1.4 on the leader alone. Each follower's batch adds a ReadIndex request and answer, and the leader confirms each batch with its own heartbeat round to four followers. When the nodes are short of CPU, as on two CPUs for five nodes, that extra work is what limits throughput, and spreading halves it.
 - **Spreading does shorten the tail with 64 clients.** p99 fell from 44 ms to 35 ms and p999 from 61 ms to 49 ms. The leader's queue of HTTP requests is shorter when four other nodes take part of the load.
 - **Lease reads are the same either way.** Only the leader holds a lease, so a lease read sent to a follower is redirected, and the client then stays on the leader. Both targets give about 13,000 lease reads/s with 16 clients.
-- **What would show the gain.** Follower reads add capacity when the leader's CPU is the limit and the followers have CPU to spare. That needs a dedicated CPU or more per node and enough client CPU to load the leader fully: at least 5 node CPUs and 2 to 4 client CPUs, so 8 or more in all. A 4-vCPU VM cannot do that, so "a five-node Linux benchmark shows the added read capacity" in #28 is still open.
+- **What would show the gain.** Follower reads add capacity when the leader's CPU is the limit and the followers have CPU to spare. That needs a dedicated CPU or more per node and enough client CPU to load the leader fully: at least 5 node CPUs and 2 to 4 client CPUs, so 8 or more in all. A 4-vCPU VM cannot do that. The run of 2026-12-21 above gets the same effect on a 4-vCPU VM by capping each node's CPU with a cgroup.
 
 ### 2026-12-19, Linux x86_64, 4 vCPUs
 

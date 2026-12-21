@@ -143,6 +143,45 @@ jobs:
             echo "a run with another target must be refused (exit 2), not exit $code" >&2
             exit 1
           fi
+      # Per-node CPU quotas through cgroups, as root since the runner's cgroup v2 tree belongs to
+      # root. The spread run again, with each node in a cgroup of its own capped at half a CPU.
+      # Compare mode must refuse it against the uncapped spread run, for the quota alone.
+      - name: Linux benchmark, five nodes capped at half a CPU each
+        run: |
+          mkdir -p build/bench-spread && mv bench/results/* build/bench-spread/
+          sudo env "PATH=$PATH" "JAVA_HOME=$JAVA_HOME" NODE_CPU_QUOTA=0.50 DURATION=2s WARMUP=1s \
+            CLIENTS=5 TARGET=all WORKLOADS=read-linearizable bench/linux/run.sh 5 | tee build/capped.txt
+          grep -q '^node CPU quota: 0.5 CPUs each, through cgroup v[12]$' build/capped.txt
+          grep -q '^time held back by the quota: n1 ' build/capped.txt
+          python3 - bench/results/linux-*.json <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1]))
+          assert doc["node_cpu_quota"] == "0.5", doc["node_cpu_quota"]
+          [run] = doc["runs"]
+          assert [n["cpu_quota"] for n in run["node_cpus"]] == ["0.5"] * 5, run["node_cpus"]
+          assert all(n["throttled_ms"] >= 0 and n["cpu_ms"] > 0 for n in run["node_cpus"]), run["node_cpus"]
+          [r] = run["results"]
+          assert r["ops"] > 0 and r["errors"] == 0, r
+          print("capped", r["ops_per_s"], "ops/s", r["p999_us"], "us p999")
+          PY
+          if ls /sys/fs/cgroup/keel-bench-* /sys/fs/cgroup/cpu/keel-bench-* 2>/dev/null; then
+            echo "the benchmark left cgroups behind" >&2
+            exit 1
+          fi
+          jar=build/libs/keel-0.1.0.jar
+          java -jar "$jar" bench-baseline bench/results/linux-*.json --out build/capped-baseline.json
+          grep -q '"node_cpu_quota": "0.5"' build/capped-baseline.json
+          java -jar "$jar" bench-compare build/capped-baseline.json bench/results/linux-*.json
+          java -jar "$jar" bench-baseline build/bench-spread/linux-*.json --out build/spread-baseline.json
+          code=0
+          java -jar "$jar" bench-compare build/spread-baseline.json bench/results/linux-*.json \
+            >build/capped-compare.txt 2>&1 || code=$?
+          cat build/capped-compare.txt
+          if [ "$code" != 2 ]; then
+            echo "a capped run must be refused against an uncapped one (exit 2), not exit $code" >&2
+            exit 1
+          fi
+          grep -q 'node_cpu_quota none in the baseline, 0.5 now' build/capped-compare.txt
 
   audit:
     runs-on: ubuntu-latest

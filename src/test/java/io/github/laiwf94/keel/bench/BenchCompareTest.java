@@ -213,6 +213,34 @@ class BenchCompareTest {
   }
 
   @Test
+  void filesWithoutACpuQuotaRanWithUncappedNodes() throws Exception {
+    // Runs from before NODE_CPU_QUOTA leave it out; their nodes had no cap.
+    String base = BenchCompare.baseline(threeRounds(), "b");
+    assertTrue(base.contains("\"node_cpu_quota\": \"none\""), base);
+    byte[] baseBytes = base.getBytes(StandardCharsets.UTF_8);
+    byte[] none =
+        doc(SETUP + ",\"node_cpu_quota\":\"none\"", run(3, 1, result("write", 1000, 1, 1, 1)));
+    assertTrue(BenchCompare.compare(baseBytes, none, 5, false).setupDifferences().isEmpty());
+    byte[] capped =
+        doc(SETUP + ",\"node_cpu_quota\":\"0.5\"", run(3, 1, result("write", 1000, 1, 1, 1)));
+    BenchCompare.BadInput e =
+        assertThrows(
+            BenchCompare.BadInput.class, () -> BenchCompare.compare(baseBytes, capped, 5, false));
+    assertTrue(
+        e.getMessage().contains("node_cpu_quota none in the baseline, 0.5 now"), e.getMessage());
+    // Two capped runs with the same quota compare; a different quota does not.
+    String cappedBase = BenchCompare.baseline(capped, "c");
+    assertTrue(cappedBase.contains("\"node_cpu_quota\": \"0.5\""), cappedBase);
+    byte[] cappedBaseBytes = cappedBase.getBytes(StandardCharsets.UTF_8);
+    assertFalse(BenchCompare.compare(cappedBaseBytes, capped, 5, false).regressed());
+    byte[] other =
+        doc(SETUP + ",\"node_cpu_quota\":\"0.25\"", run(3, 1, result("write", 1000, 1, 1, 1)));
+    assertEquals(
+        List.of("node_cpu_quota 0.5 in the baseline, 0.25 now"),
+        BenchCompare.compare(cappedBaseBytes, other, 5, true).setupDifferences());
+  }
+
+  @Test
   void refusesFilesThatAreNotValidMeasurements() {
     byte[] good = threeRounds();
     final class Case {

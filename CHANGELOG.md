@@ -4,13 +4,15 @@ All notable changes to keel. Dates are when the work landed on main.
 
 ## Unreleased
 
-### Week 5 (2026-11-30 to 2026-12-06, in progress): pipelined sessions, back-pressure, follower reads and Linux benchmarks
+### Week 5 (2026-11-30 to 2026-12-06, finished 2026-12-21): pipelined sessions, back-pressure, follower reads and Linux benchmarks
 
 Added
 - A session keeps the results of up to 64 requests in flight, so retries arriving in any order each apply once. The Java client pipelines up to 64 writes on its session, and `putAsync` and `deleteAsync` start one without waiting.
 - The leader bounds the writes waiting on it (`--max-pending-writes`, 8,192 by default) and refuses more at once with 503 and `Retry-After: 1` (`keel_pending_writes`, `keel_writes_shed_total`). The Java client waits as asked and stays on the node.
 - Followers serve linearizable reads by asking the leader for a ReadIndex and waiting to apply up to it.
 - `bench/linux/run.sh` runs three and five nodes on fixed CPU sets and records ops/s and p50, p99 and p999. `bench/baseline.json` and `--compare` flag regressions over 5%. `TARGET=leader|all` compares leader-only reads with clients spread over every node.
+- On five nodes capped at 0.3 CPU each, spreading clients over every node serves 1.74 times the linearizable reads of the leader alone (10,769 against 6,182 per second, bench/RESULTS.md).
+- `NODE_CPU_QUOTA` in `bench/linux/run.sh` caps each node at a share of a CPU through a cgroup of its own (v1 or v2), so five nodes on one small machine behave like five small machines. Each round reports the CPU time every node used and the time its quota held it back, and compare mode refuses to set runs with different quotas against each other.
 - `KeelClient.responses()` counts every response the client received by HTTP status, retries and redirects included, with 0 for attempts that got none.
 - `OverloadEndToEndTest`: three nodes in their own JVMs and four pipelined clients offering twice the pending-write limit get only 200s and 503s, every 503 is a shed write, the leader keeps its term, and every write applies exactly once.
 
