@@ -3,16 +3,22 @@ package io.github.laiwf94.keel.server;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Entry;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.Message;
+import io.github.laiwf94.keel.raft.RaftLog;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.raft.ReadMode;
+import io.github.laiwf94.keel.raft.Snapshot;
+import io.github.laiwf94.keel.raft.SnapshotData;
+import io.github.laiwf94.keel.raft.SnapshotMeta;
 import io.github.laiwf94.keel.raft.Storage;
 import io.github.laiwf94.keel.replica.Outcome;
 import io.github.laiwf94.keel.replica.ReadOutcome;
 import io.github.laiwf94.keel.replica.Replica;
 import io.github.laiwf94.keel.replica.StateMachine;
+import io.github.laiwf94.keel.storage.Backup;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -264,6 +270,52 @@ public final class NodeLoop implements AutoCloseable {
       f.complete(new ReadResult.Failed<>(OVERLOADED + ": the event loop's queue is full"));
     }
     return f;
+  }
+
+  /**
+   * Captures the state to back up at one committed index, confirmed with ReadIndex exactly as a
+   * linearizable read is, so the backup holds every write acknowledged before the request. A
+   * follower confirms with its leader and serves the backup itself. The result holds the snapshot
+   * this node had at that index, with a reference to its bytes that the caller must {@link
+   * Backup.Point#release release}, and the log entries after it. The value is empty in the moment
+   * after this node received a snapshot from the leader and before it restored it; asking again
+   * then succeeds.
+   */
+  public CompletableFuture<ReadResult<Optional<Backup.Point>>> backupPoint() {
+    return read(Consistency.LINEARIZABLE, this::capturePoint);
+  }
+
+  /** Runs on the loop thread, right after a read was confirmed at the applied index. */
+  private Optional<Backup.Point> capturePoint() {
+    RaftNode node = replica.node();
+    RaftLog raftLog = node.log();
+    long applied = replica.appliedIndex();
+    SnapshotMeta meta = raftLog.snapshot();
+    Optional<Snapshot> snapshot = node.latestSnapshot();
+    if (meta.index() > applied || applied > raftLog.lastIndex()) {
+      return Optional.empty();
+    }
+    Optional<SnapshotData> data = Optional.empty();
+    if (meta.index() > 0) {
+      if (snapshot.isEmpty()
+          || snapshot.get().meta().index() != meta.index()
+          || snapshot.get().meta().term() != meta.term()) {
+        return Optional.empty();
+      }
+      data = Optional.of(snapshot.get().data());
+    }
+    List<Entry> entries = new ArrayList<>((int) Math.min(applied - meta.index(), 1 << 20));
+    for (long i = meta.index() + 1; i <= applied; i++) {
+      entries.add(raftLog.entry(i));
+    }
+    data.ifPresent(SnapshotData::retain);
+    try {
+      return Optional.of(new Backup.Point(meta, data, entries));
+    } catch (RuntimeException e) {
+      data.ifPresent(SnapshotData::release);
+      log.error("backup_point", "error", e.toString());
+      return Optional.empty();
+    }
   }
 
   private record TransferWatch(

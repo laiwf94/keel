@@ -174,9 +174,22 @@ try (ConfigService.Subscription sub = config.subscribe(now)) {
 }
 ```
 
-Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` (all three need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
+Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` and `GET /v1/backup` (all four need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.
+
+`GET /v1/backup` (admin token) streams a backup of the live cluster from any node: the latest snapshot plus the log up to an index confirmed with ReadIndex, so it holds every write acknowledged before the request. The response carries the exact length and `Keel-Backup-Index`; the file starts with a JSON manifest (cluster id, node, index and term, snapshot index and size, members) and ends with the SHA-256 of everything before it. Writes carry on while it streams, and the node holds only a 64 KiB buffer for it whatever the size of the snapshot.
+
+Here n2 is a follower of n3, after 30 writes:
+
+```sh
+$ curl -s -H "Authorization: Bearer $KEEL_ADMIN_TOKEN" -o keel.backup -D - localhost:8082/v1/backup | grep -i 'keel-backup\|content-length'
+Keel-backup-term: 1
+Content-length: 2808
+Keel-backup-index: 31
+$ head -c 220 keel.backup | tail -c +13
+{"format":1,"cluster_id":"4bd939f83ee875c7be27ca54a05781db","node":"n2","created_at_ms":1797910793152,"index":31,"term":1,"snapshot_index":0,"snapshot_term":0,"snapshot_bytes":0,"entries":31,"members":[
+```
 
 ## What happens when things break
 

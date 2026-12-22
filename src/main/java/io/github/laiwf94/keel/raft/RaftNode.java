@@ -245,6 +245,15 @@ public final class RaftNode {
     return log;
   }
 
+  /**
+   * The snapshot the log starts after, with its bytes, or empty if this node has never had one. The
+   * bytes stay valid only while storage holds them: a caller that reads them later takes a
+   * reference with {@link SnapshotData#retain()} first.
+   */
+  public Optional<Snapshot> latestSnapshot() {
+    return Optional.ofNullable(latestSnapshot);
+  }
+
   /** Advances logical time by one tick. */
   public void tick() {
     now++;

@@ -15,6 +15,8 @@ import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.replica.Outcome;
+import io.github.laiwf94.keel.storage.Backup;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -61,6 +63,7 @@ import java.util.regex.Pattern;
  * GET    /v1/status
  * GET    /v1/members         POST /v1/members?id=&amp;peer=&amp;client=   DELETE /v1/members/{id}
  * POST   /v1/leader[?to=id]  hands leadership to {@code id}, or to the most caught-up voter
+ * GET    /v1/backup          streams a backup at a ReadIndex-confirmed index (admin token)
  * GET    /metrics            GET /healthz
  * </pre>
  *
@@ -192,6 +195,8 @@ public final class HttpApi implements AutoCloseable {
   private final Metrics.Counter requests;
   private final Metrics.Counter errors;
   private final Metrics.Counter watchesCompacted;
+  private final Metrics.Counter backups;
+  private final Metrics.Counter backupBytes;
   private final java.util.concurrent.atomic.AtomicInteger watching =
       new java.util.concurrent.atomic.AtomicInteger();
 
@@ -228,6 +233,8 @@ public final class HttpApi implements AutoCloseable {
             "keel_watch_compacted_total",
             "Watches refused or ended because the history they needed was dropped.");
     metrics.gauge("keel_watch_streams", "Watch streams open.", watching::get);
+    this.backups = metrics.counter("keel_backups_total", "Backups streamed in full.");
+    this.backupBytes = metrics.counter("keel_backup_bytes_total", "Bytes of backups streamed.");
     metrics.gauge(
         "keel_watch_history_changes",
         "Changes held in the watch history.",
@@ -342,8 +349,15 @@ public final class HttpApi implements AutoCloseable {
     try {
       r = route(ex);
       if (r == null) {
-        // A watch stream, already answered and ended.
-        log.debug("http", "request_id", requestId, "path", "/v1/watch", "status", 200);
+        // A watch or backup stream, already answered and ended.
+        log.debug(
+            "http",
+            "request_id",
+            requestId,
+            "path",
+            ex.getRequestURI().getRawPath(),
+            "status",
+            200);
         ex.close();
         return;
       }
@@ -481,7 +495,101 @@ public final class HttpApi implements AutoCloseable {
       authorizeAdmin(ex);
       return transferLeader(ex);
     }
+    if (path.equals("/v1/backup")) {
+      requireMethod(method, "GET");
+      authorizeAdmin(ex);
+      return backup(ex);
+    }
     return Response.error(404, "no such endpoint");
+  }
+
+  /**
+   * Streams a backup of the cluster at one index (see {@link Backup}). The index is confirmed with
+   * ReadIndex like a linearizable read, so the backup holds every write acknowledged before the
+   * request, and any node serves it: a follower confirms the index with its leader and sends its
+   * own snapshot and log. The response has the exact length of the backup and the index in {@code
+   * Keel-Backup-Index}; the SHA-256 is the last 32 bytes of the body.
+   *
+   * <p>Returns null once the stream has been sent.
+   */
+  private Response backup(HttpExchange ex) throws BadRequest {
+    Map<String, String> params = rawQuery(ex);
+    if (!params.isEmpty()) {
+      throw new BadRequest(400, "unknown parameter " + params.keySet().iterator().next());
+    }
+    CompletableFuture<ReadResult<Optional<Backup.Point>>> f = loop.backupPoint();
+    ReadResult<Optional<Backup.Point>> r;
+    try {
+      r = f.get(opts.requestTimeout().toMillis(), TimeUnit.MILLISECONDS);
+    } catch (TimeoutException | InterruptedException e) {
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      // The point may still arrive; its snapshot reference must not leak.
+      var unused = f.thenAccept(HttpApi::release);
+      return Response.error(503, "timed out confirming the backup index").with("Retry-After", "1");
+    } catch (ExecutionException e) {
+      throw new IllegalStateException(e.getCause());
+    }
+    return switch (r) {
+      case ReadResult.NotLeader<Optional<Backup.Point>> n -> redirect(ex, n.leaderHint());
+      case ReadResult.Failed<Optional<Backup.Point>> x ->
+          Response.error(503, x.reason()).with("Retry-After", "1");
+      case ReadResult.Value<Optional<Backup.Point>> v ->
+          v.value().isEmpty()
+              ? Response.error(503, "this node is installing a snapshot; retry")
+                  .with("Retry-After", "1")
+              : streamBackup(ex, v.value().get());
+    };
+  }
+
+  private static void release(ReadResult<Optional<Backup.Point>> r) {
+    if (r instanceof ReadResult.Value<Optional<Backup.Point>> v) {
+      v.value().ifPresent(Backup.Point::release);
+    }
+  }
+
+  private Response streamBackup(HttpExchange ex, Backup.Point point) {
+    try {
+      Backup.Manifest m =
+          point.manifest(clusterId.get().orElse(""), loop.status().id(), opts.clock().millis());
+      long size = Backup.size(point, m);
+      Headers h = ex.getResponseHeaders();
+      h.set("Content-Type", "application/octet-stream");
+      h.set("Cache-Control", "no-store");
+      h.set("X-Content-Type-Options", "nosniff");
+      h.set("Content-Disposition", "attachment; filename=\"keel-" + m.index() + ".backup\"");
+      h.set("Keel-Backup-Index", Long.toString(m.index()));
+      h.set("Keel-Backup-Term", Long.toString(m.term()));
+      h.set("Keel-Snapshot-Index", Long.toString(m.snapshotIndex()));
+      long start = System.nanoTime();
+      ex.sendResponseHeaders(200, size);
+      try (OutputStream out = new BufferedOutputStream(ex.getResponseBody(), 64 << 10)) {
+        String sha = Backup.write(out, point, m);
+        backups.inc();
+        backupBytes.add(size);
+        log.info(
+            "backup",
+            "index",
+            m.index(),
+            "snapshot_index",
+            m.snapshotIndex(),
+            "entries",
+            m.entries(),
+            "bytes",
+            size,
+            "sha256",
+            sha,
+            "ms",
+            (System.nanoTime() - start) / 1_000_000);
+      }
+    } catch (IOException e) {
+      // The client went away, or the snapshot could not be read; the client sees a short body.
+      log.warn("backup_aborted", "error", e.toString());
+    } finally {
+      point.release();
+    }
+    return null;
   }
 
   /** A JSON object whose fields keep the order given, so responses read the same every time. */
