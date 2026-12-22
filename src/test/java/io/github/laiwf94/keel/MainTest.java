@@ -1,5 +1,6 @@
 package io.github.laiwf94.keel;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -9,9 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.net.TestPki;
 import io.github.laiwf94.keel.net.Tls;
+import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
 import io.github.laiwf94.keel.server.NodeLoop;
+import io.github.laiwf94.keel.server.RestoreTest;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -595,6 +598,178 @@ class MainTest {
           Main.UsageException.class,
           () -> Main.serverConfig(new Main.Args(argv, 1, env)),
           String.join(" ", bad));
+    }
+  }
+
+  @Test
+  void restoreWritesADirectoryThatTheCommandItPrintsStarts() throws Exception {
+    Path backup = tmp.resolve("old.backup");
+    Files.write(backup, RestoreTest.backupBytes());
+    int peer = freePort();
+    int client = freePort();
+    String members = "r1@127.0.0.1:" + peer + "@127.0.0.1:" + client;
+    Path data = tmp.resolve("restored");
+    Map<String, String> env = Map.of();
+    assertEquals(
+        0,
+        run(
+            env,
+            "restore",
+            backup.toString(),
+            "--id",
+            "r1",
+            "--members",
+            members,
+            "--data",
+            data.toString(),
+            "--session-timeout",
+            "1m",
+            "--max-sessions",
+            "1000"));
+    List<String> lines = out().lines().toList();
+    assertEquals(3, lines.size(), out());
+    assertTrue(
+        lines.get(0).startsWith("backup of cluster old from n2 at index 40 term 3, sha256 "));
+    assertTrue(lines.get(1).startsWith("restored 36 keys into " + data + " for cluster "), out());
+    String prefix = "start it with: keel server ";
+    String suffix = " and the new cluster's --secret";
+    assertTrue(lines.get(2).startsWith(prefix) && lines.get(2).endsWith(suffix), lines.get(2));
+    String command =
+        lines.get(2).substring(prefix.length(), lines.get(2).length() - suffix.length());
+
+    // The printed command, with a secret and the bind addresses, starts a leader that serves the
+    // backup's keys under the new cluster id.
+    List<String> argv = new java.util.ArrayList<>(List.of("server"));
+    argv.addAll(List.of(command.split(" ")));
+    argv.addAll(
+        List.of(
+            "--secret",
+            "a new secret of enough length",
+            "--peer-bind",
+            "127.0.0.1:" + peer,
+            "--http-bind",
+            "127.0.0.1:" + client));
+    KeelServer.Config config =
+        Main.serverConfig(new Main.Args(argv.toArray(String[]::new), 1, env));
+    try (KeelServer s =
+        KeelServer.start(
+            config, new PrintStream(new ByteArrayOutputStream(), true, UTF_8), () -> {})) {
+      long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+      while (s.loop().status().role() != RaftNode.Role.LEADER && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertEquals(RaftNode.Role.LEADER, s.loop().status().role(), "a cluster of one leads");
+      Map<String, String> clientEnv = Map.of("KEEL_ENDPOINTS", "http://127.0.0.1:" + client);
+      assertEquals(0, run(clientEnv, "get", "k5"));
+      assertEquals("w30\n", out());
+      assertEquals(0, run(clientEnv, "get", "k19"));
+      assertEquals("v19\n", out());
+      assertEquals(0, run(clientEnv, "put", "after", "restore"));
+      assertEquals(0, run(clientEnv, "status"));
+      assertTrue(out().contains(config.clusterId().orElseThrow()), out());
+      assertFalse(out().contains("\"old\""), out());
+    }
+
+    // Running it again on the same directory is refused and changes nothing.
+    assertEquals(
+        1,
+        run(
+            env,
+            "restore",
+            backup.toString(),
+            "--id",
+            "r1",
+            "--members",
+            members,
+            "--data",
+            data.toString()));
+    assertTrue(err().contains("is not empty"), err());
+  }
+
+  @Test
+  void restoreRefusesBadFilesAndArguments() throws Exception {
+    byte[] good = RestoreTest.backupBytes();
+    Path partial = tmp.resolve("partial.backup");
+    Files.write(partial, java.util.Arrays.copyOf(good, good.length - 10));
+    Path backup = tmp.resolve("good.backup");
+    Files.write(backup, good);
+    Map<String, String> env = Map.of();
+    String one = "r1@127.0.0.1:1@127.0.0.1:2";
+    Path data = tmp.resolve("d");
+
+    assertEquals(
+        1,
+        run(
+            env,
+            "restore",
+            partial.toString(),
+            "--id",
+            "r1",
+            "--members",
+            one,
+            "--data",
+            data.toString()));
+    assertTrue(err().startsWith("keel: refusing " + partial + ": "), err());
+    assertFalse(Files.exists(data));
+    assertEquals(
+        1, run(env, "restore", tmp.resolve("missing").toString(), "--id", "r1", "--members", one));
+    assertTrue(err().contains("no backup file"), err());
+
+    for (String[] bad :
+        new String[][] {
+          {},
+          {backup.toString(), backup.toString(), "--id", "r1", "--members", one},
+          {backup.toString(), "--members", one},
+          {backup.toString(), "--id", "r1"},
+          {backup.toString(), "--id", "r1", "--members", one + ",r2@127.0.0.1:3@127.0.0.1:4"},
+          {backup.toString(), "--id", "r2", "--members", one},
+          {backup.toString(), "--id", "r1", "--members", one, "--cluster-id", "no spaces"},
+          {backup.toString(), "--id", "r1", "--members", one, "--max-sessions", "0"},
+          {backup.toString(), "--id", "r1", "--members", one, "--session-timeout", "0s"},
+        }) {
+      String[] argv = new String[bad.length + 1];
+      argv[0] = "restore";
+      System.arraycopy(bad, 0, argv, 1, bad.length);
+      assertEquals(2, run(env, argv), String.join(" ", bad));
+      assertTrue(err().contains("usage: keel"), err());
+    }
+    assertFalse(Files.exists(data));
+
+    assertEquals(
+        0,
+        run(
+            env,
+            "restore",
+            backup.toString(),
+            "--id",
+            "r1",
+            "--members",
+            one,
+            "--data",
+            data.toString(),
+            "--cluster-id",
+            "pinned-id"));
+    assertTrue(out().contains("for cluster pinned-id"), out());
+    assertEquals(
+        1,
+        run(
+            env,
+            "restore",
+            backup.toString(),
+            "--id",
+            "r1",
+            "--members",
+            one,
+            "--data",
+            tmp.resolve("e").toString(),
+            "--cluster-id",
+            "old"));
+    assertTrue(err().contains("needs a new id"), err());
+  }
+
+  static int freePort() throws IOException {
+    try (java.net.ServerSocket s = new java.net.ServerSocket(0)) {
+      return s.getLocalPort();
     }
   }
 }

@@ -191,6 +191,26 @@ $ head -c 220 keel.backup | tail -c +13
 {"format":1,"cluster_id":"4bd939f83ee875c7be27ca54a05781db","node":"n2","created_at_ms":1797910793152,"index":31,"term":1,"snapshot_index":0,"snapshot_term":0,"snapshot_bytes":0,"entries":31,"members":[
 ```
 
+`keel restore` turns a backup into the data directory of a new cluster of one node. It checks the whole file against its SHA-256 before it writes anything, so a cut or damaged copy is refused, then replays the snapshot and the log into a state machine and writes it as a snapshot at the backup's index, with this node as the only member and a new cluster id (random, or `--cluster-id`). The nodes of the old cluster refuse to talk to it, so a restored copy never mixes with the cluster it came from. The target must be missing or empty; the directory is written under a temporary name next to it and renamed into place, so it either holds the whole restore or does not appear. If the cluster ran with other `--session-timeout` or `--max-sessions` than the defaults, pass the same values. Start the node with the command it prints and a secret for the new cluster; it leads at once and carries on from the backup's index.
+
+Here a three-node cluster with 31 keys was backed up from n2 and stopped:
+
+```sh
+$ java -jar build/libs/keel-0.1.0.jar restore keel.backup --id r1 --members r1@127.0.0.1:7101@127.0.0.1:8181 --data data/r1
+backup of cluster 4ac4b6ac3e234e9255ce4d70ff67aadc from n2 at index 32 term 1, sha256 b35672dff96f9a1e93da1260494e071ba54262cb3f70ec5017439a95c2e6cb41
+restored 31 keys into data/r1 for cluster ffa6a83bef40b71c1ad4559cb2d5eb53 with the single member r1
+start it with: keel server --id r1 --members r1@127.0.0.1:7101@127.0.0.1:8181 --data data/r1 --cluster-id ffa6a83bef40b71c1ad4559cb2d5eb53 and the new cluster's --secret
+$ java -jar build/libs/keel-0.1.0.jar server --id r1 --members r1@127.0.0.1:7101@127.0.0.1:8181 --data data/r1 \
+    --peer-bind 127.0.0.1:7101 --http-bind 127.0.0.1:8181 --secret "$NEW_SECRET" &
+$ KEEL_ENDPOINTS=http://127.0.0.1:8181 java -jar build/libs/keel-0.1.0.jar get greeting
+hello
+$ KEEL_ENDPOINTS=http://127.0.0.1:8181 java -jar build/libs/keel-0.1.0.jar status
+{"id":"r1","cluster_id":"ffa6a83bef40b71c1ad4559cb2d5eb53","role":"leader","term":2,"leader":"r1","commit_index":34,"applied_index":34,"last_index":34,"snapshot_index":32,"members":[{"id":"r1","peer":"127.0.0.1:7101","client":"127.0.0.1:8181","voter":true}]}
+$ head -c 1000 keel.backup > partial.backup
+$ java -jar build/libs/keel-0.1.0.jar restore partial.backup --id r2 --members r2@127.0.0.1:7102@127.0.0.1:8182 --data data/r2
+keel: refusing partial.backup: truncated input: 218 snapshot bytes expected
+```
+
 ## What happens when things break
 
 A write is acknowledged only after a majority of nodes has it on disk, so losing any minority of nodes loses no acknowledged write. When the leader dies, the others elect a new one within one election timeout (250 to 500 ms by default) and the client retries there. A leader cut off from the majority stops accepting writes within an election timeout and never serves a linearizable read; its uncommitted writes are discarded when the partition heals. A write whose fate is unknown, because the leader changed or the request timed out, is reported as such (503 or 504), never as a success or a failure, and retrying it under the same session is safe. A torn final write to the log is cut off on restart; corruption anywhere else stops the node rather than silently dropping data.

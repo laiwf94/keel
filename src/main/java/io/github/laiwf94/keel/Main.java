@@ -8,6 +8,8 @@ import io.github.laiwf94.keel.client.Scan;
 import io.github.laiwf94.keel.client.Txn;
 import io.github.laiwf94.keel.client.TxnResult;
 import io.github.laiwf94.keel.client.Watch;
+import io.github.laiwf94.keel.codec.CodecException;
+import io.github.laiwf94.keel.kv.KvMachine;
 import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
@@ -16,6 +18,8 @@ import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.server.KeelServer;
 import io.github.laiwf94.keel.server.NodeLoop;
+import io.github.laiwf94.keel.server.Restore;
+import io.github.laiwf94.keel.storage.Backup;
 import io.github.laiwf94.keel.storage.StorageException;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -61,6 +65,9 @@ public final class Main {
                                    resuming after a lost node (--from VERSION, --count N)
         status                     show the node's view of the cluster
         members add <id> <peer> <client> | members remove <id>
+        restore <backup-file>      write a data directory for a new single-node cluster from a
+                                   backup (--id, --members with this one node, --data, optional
+                                   --cluster-id, --session-timeout, --max-sessions)
         load                       write unique keys and record every acknowledged write
                                    (--duration, --clients, --out, --prefix, --stop-file)
         verify                     read back every write recorded by load
@@ -166,6 +173,7 @@ public final class Main {
         case "server" -> server(a, out);
         case "put", "get", "delete", "status", "members", "scan", "txn", "watch" ->
             client(argv[0], a, out, err);
+        case "restore" -> restore(a, out);
         case "load" -> Workloads.load(a, out);
         case "verify" -> Workloads.verify(a, out);
         case "bench" -> Workloads.bench(a, out);
@@ -389,6 +397,84 @@ public final class Main {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }
+    return 0;
+  }
+
+  /**
+   * {@code keel restore <backup>}: checks a backup and writes a data directory from it for a new
+   * cluster whose only member is this node, with a new cluster id. The node is then started with
+   * {@code keel server} and the same {@code --id}, {@code --members} and {@code --data}.
+   */
+  private static int restore(Args a, PrintStream out) throws UsageException, IOException {
+    if (a.positional.size() != 1) {
+      throw new UsageException(
+          "usage: keel restore <backup-file> --id ID --members ID@PEER@CLIENT");
+    }
+    Path backup = Path.of(a.positional.get(0));
+    if (!Files.isRegularFile(backup)) {
+      throw new IOException("no backup file " + backup);
+    }
+    String id = a.require("id");
+    Configuration members = parseMembers(a.require("members"));
+    if (members.members().size() != 1 || !members.contains(id)) {
+      throw new UsageException(
+          "--members must be this node ("
+              + id
+              + ") alone: a restore makes a single-node cluster,"
+              + " and the others join it");
+    }
+    Optional<String> clusterId = a.get("cluster-id");
+    if (clusterId.isPresent()) {
+      try {
+        ClusterId.validate(clusterId.get());
+      } catch (IllegalArgumentException e) {
+        throw new UsageException("--cluster-id: " + e.getMessage());
+      }
+    }
+    long sessionTimeoutMs = a.duration("session-timeout", "10m").toMillis();
+    int maxSessions = a.integer("max-sessions", 100_000);
+    if (sessionTimeoutMs < 1 || maxSessions < 1) {
+      throw new UsageException("--session-timeout and --max-sessions must be positive");
+    }
+    Path data = Path.of(a.get("data", "data/" + id));
+    KvMachine machine = new KvMachine(sessionTimeoutMs, maxSessions);
+    Restore.Result r;
+    try {
+      r = Restore.restore(backup, data, members.members().get(0), clusterId, machine);
+    } catch (CodecException e) {
+      throw new IOException("refusing " + backup + ": " + e.getMessage(), e);
+    }
+    Backup.Manifest m = r.source();
+    out.println(
+        "backup of cluster "
+            + (m.clusterId().isEmpty() ? "(unknown)" : m.clusterId())
+            + " from "
+            + m.node()
+            + " at index "
+            + m.index()
+            + " term "
+            + m.term()
+            + ", sha256 "
+            + r.sha256());
+    out.println(
+        "restored "
+            + machine.size()
+            + " keys into "
+            + data
+            + " for cluster "
+            + r.clusterId()
+            + " with the single member "
+            + id);
+    out.println(
+        "start it with: keel server --id "
+            + id
+            + " --members "
+            + a.require("members")
+            + " --data "
+            + data
+            + " --cluster-id "
+            + r.clusterId()
+            + " and the new cluster's --secret");
     return 0;
   }
 
