@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.kv.KvMachine;
 import io.github.laiwf94.keel.raft.Entry;
 import io.github.laiwf94.keel.raft.EntryType;
@@ -18,6 +19,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -25,8 +27,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -44,6 +44,7 @@ class BackupApiTest {
   String leader;
   String follower;
   final HttpClient http = HttpClient.newHttpClient();
+  KeelClient client;
 
   @BeforeAll
   void start() throws Exception {
@@ -53,10 +54,18 @@ class BackupApiTest {
     cluster.startAll();
     leader = cluster.leaderId();
     follower = cluster.ports.keySet().stream().filter(k -> !k.equals(leader)).findFirst().get();
+    client =
+        new KeelClient(
+            new KeelClient.Options(
+                cluster.ports.keySet().stream().map(id -> URI.create(cluster.url(id))).toList(),
+                Optional.of("client-token"),
+                Duration.ofSeconds(2),
+                Duration.ofSeconds(20)));
   }
 
   @AfterAll
   void stop() {
+    client.close();
     cluster.close();
     http.close();
   }
@@ -66,17 +75,12 @@ class BackupApiTest {
         .header("Authorization", "Bearer " + token);
   }
 
+  /**
+   * Writes through a client that follows the leader and retries under the same session number, so
+   * an election on a slow machine costs a retry instead of failing the test (#97).
+   */
   long put(String key, String value) throws Exception {
-    HttpResponse<String> r =
-        http.send(
-            req(leader, "/v1/kv/" + key, "client-token")
-                .PUT(HttpRequest.BodyPublishers.ofString(value))
-                .build(),
-            HttpResponse.BodyHandlers.ofString());
-    assertEquals(200, r.statusCode(), r.body());
-    Matcher m = Pattern.compile("\"version\":(\\d+)").matcher(r.body());
-    assertTrue(m.find(), r.body());
-    return Long.parseLong(m.group(1));
+    return client.put(key, value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
   }
 
   HttpResponse<byte[]> backup(String node) throws Exception {
@@ -113,7 +117,11 @@ class BackupApiTest {
     return out.toByteArray();
   }
 
-  /** The serialized state of a server's state machine, taken on its loop thread. */
+  /**
+   * The serialized state of a server's state machine at {@code atIndex}, taken on its loop thread.
+   * The caller writes nothing after that index, so only the no-op of a new leader can follow it,
+   * and a no-op leaves the state machine as it was.
+   */
   byte[] serverState(String id, long atIndex) throws Exception {
     NodeLoop loop = cluster.servers.get(id).loop();
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -125,7 +133,7 @@ class BackupApiTest {
         loop.execute(
             () -> {
               try {
-                if (loop.status().appliedIndex() != atIndex) {
+                if (loop.status().appliedIndex() < atIndex) {
                   throw new IOException(id + " is at " + loop.status().appliedIndex());
                 }
                 f.complete(snapshotOf((KvMachine) loop.machine()));
