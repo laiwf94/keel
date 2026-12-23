@@ -8,6 +8,7 @@ import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.storage.FileStorage;
@@ -15,17 +16,21 @@ import io.github.laiwf94.keel.storage.StorageException;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.SSLContext;
 
 /** One keel node: storage, peer transport, event loop and HTTP API wired together. */
 public final class KeelServer implements AutoCloseable {
@@ -47,6 +52,8 @@ public final class KeelServer implements AutoCloseable {
    *     HTTP. Its CA file is not used: clients are not asked for certificates.
    * @param tlsReloadInterval how often the TLS files are checked for changes; zero to check only
    *     when {@link KeelServer#reloadTls()} is called
+   * @param join for a node started outside the cluster, how it asks to be let in; empty for a
+   *     founding node, or one an operator adds with {@code POST /v1/members}
    */
   public record Config(
       String id,
@@ -70,7 +77,31 @@ public final class KeelServer implements AutoCloseable {
       long sessionTimeoutMs,
       int maxSessions,
       Log.Level logLevel,
-      Watches watches) {}
+      Watches watches,
+      Optional<Join> join) {}
+
+  /**
+   * How a node that starts outside the cluster joins it through {@code POST /v1/join}.
+   *
+   * @param endpoints client API URLs of one or more nodes of the cluster; any of them will do
+   * @param peerAddress host:port the cluster's nodes reach this node's peer port at
+   * @param clientAddress host:port clients reach this node's API at
+   * @param adminToken the cluster's admin token, which {@code POST /v1/join} needs
+   * @param tlsCa the CA to trust for {@code https://} endpoints; empty for {@code http://}
+   */
+  public record Join(
+      List<URI> endpoints,
+      String peerAddress,
+      String clientAddress,
+      String adminToken,
+      Optional<Path> tlsCa) {
+    public Join {
+      endpoints = List.copyOf(endpoints);
+      if (endpoints.isEmpty()) {
+        throw new IllegalArgumentException("a join needs at least one endpoint");
+      }
+    }
+  }
 
   /**
    * Settings for watches.
@@ -92,6 +123,7 @@ public final class KeelServer implements AutoCloseable {
   private final NodeLoop loop;
   private final HttpApi http;
   private final Optional<TlsReloader> tlsReloader;
+  private final Optional<Joiner> joiner;
   private final TtlSweeper sweeper;
   private final Log log;
   private final Duration handoffTimeout;
@@ -106,6 +138,7 @@ public final class KeelServer implements AutoCloseable {
       NodeLoop loop,
       HttpApi http,
       Optional<TlsReloader> tlsReloader,
+      Optional<Joiner> joiner,
       TtlSweeper sweeper,
       Log log,
       Duration handoffTimeout) {
@@ -114,6 +147,7 @@ public final class KeelServer implements AutoCloseable {
     this.loop = loop;
     this.http = http;
     this.tlsReloader = tlsReloader;
+    this.joiner = joiner;
     this.sweeper = sweeper;
     this.log = log;
     this.handoffTimeout = handoffTimeout;
@@ -222,6 +256,8 @@ public final class KeelServer implements AutoCloseable {
       throw e;
     }
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
+    // Peer addresses a joining node learns from the cluster before its log holds a configuration.
+    Map<String, String> peerHints = new ConcurrentHashMap<>();
     PeerTransport transport = null;
     NodeLoop loop = null;
     try {
@@ -232,7 +268,14 @@ public final class KeelServer implements AutoCloseable {
               secrets(c),
               c.peerBind(),
               peer ->
-                  loopRef.get().status().config().member(peer).map(m -> address(m.peerAddress())),
+                  loopRef
+                      .get()
+                      .status()
+                      .config()
+                      .member(peer)
+                      .map(Member::peerAddress)
+                      .or(() -> Optional.ofNullable(peerHints.get(peer)))
+                      .map(KeelServer::address),
               m -> loopRef.get().receive(m),
               PeerTransport.Options.DEFAULTS,
               peerTls);
@@ -292,6 +335,17 @@ public final class KeelServer implements AutoCloseable {
       if (storage.tornBytesDropped() > 0) {
         log.warn("torn_tail", "bytes_dropped", storage.tornBytesDropped());
       }
+      Optional<Joiner> joiner = Optional.empty();
+      if (c.join().isPresent()) {
+        if (Joiner.needed(c.id(), loop.status().config())) {
+          Join j = c.join().get();
+          Optional<SSLContext> trust =
+              j.tlsCa().isPresent() ? Optional.of(Tls.trusting(j.tlsCa().get())) : Optional.empty();
+          joiner = Optional.of(new Joiner(j, c.id(), loop, log, trust, peerHints));
+        } else if (loop.status().config().member(c.id()).isEmpty()) {
+          log.warn("not_rejoining", "reason", "this node was removed from the cluster");
+        }
+      }
       // Both ports are bound and nothing has been sent or accepted yet.
       storeGenerated(cluster, storage);
       transport.start();
@@ -299,6 +353,7 @@ public final class KeelServer implements AutoCloseable {
       http.start();
       sweeper.start();
       reloader.ifPresent(TlsReloader::start);
+      joiner.ifPresent(Joiner::start);
       log.info(
           "listening",
           "peer_port",
@@ -317,6 +372,7 @@ public final class KeelServer implements AutoCloseable {
           loop,
           http,
           reloader,
+          joiner,
           sweeper,
           log,
           handoffTimeout(c.raft(), c.loop()));
@@ -377,6 +433,11 @@ public final class KeelServer implements AutoCloseable {
     return transport;
   }
 
+  /** The joiner, for tests: present while a node started with a join has not been let in. */
+  Optional<Joiner> joiner() {
+    return joiner;
+  }
+
   /** The TLS reloader, for tests. */
   Optional<TlsReloader> tlsReloader() {
     return tlsReloader;
@@ -404,6 +465,7 @@ public final class KeelServer implements AutoCloseable {
     }
     closed = true;
     log.info("stopping");
+    joiner.ifPresent(Joiner::close);
     tlsReloader.ifPresent(TlsReloader::close);
     sweeper.close();
     http.close();

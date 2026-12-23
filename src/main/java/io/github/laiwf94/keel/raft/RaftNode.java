@@ -222,6 +222,11 @@ public final class RaftNode {
     return log.latestConfig();
   }
 
+  /** The index of the entry that set {@link #config()}, or the snapshot's index if none has. */
+  public long configIndex() {
+    return log.latestConfigIndex();
+  }
+
   public long commitIndex() {
     return commitIndex;
   }

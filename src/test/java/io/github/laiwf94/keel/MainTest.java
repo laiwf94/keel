@@ -18,6 +18,7 @@ import io.github.laiwf94.keel.server.RestoreTest;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -364,6 +365,74 @@ class MainTest {
     assertThrows(Main.UsageException.class, () -> Main.bind("nonsense", "x"));
   }
 
+  private static KeelServer.Config server(String... flags) throws Exception {
+    String[] argv = new String[flags.length + 1];
+    argv[0] = "server";
+    System.arraycopy(flags, 0, argv, 1, flags.length);
+    return Main.serverConfig(
+        new Main.Args(argv, 1, Map.of("KEEL_ID", "n1", "KEEL_SECRET", "sixteen bytes at least")));
+  }
+
+  @Test
+  void bootstrapAndJoinNeedNoMemberList() throws Exception {
+    KeelServer.Config b =
+        server("--bootstrap", "--peer-bind", "10.1.1.1:7000", "--advertise-client", "n1:8080");
+    assertEquals(
+        List.of(new io.github.laiwf94.keel.raft.Member("n1", "10.1.1.1:7000", "n1:8080", true)),
+        b.initial().members());
+    assertTrue(b.join().isEmpty());
+    assertEquals(
+        "[::1]:7000",
+        server("--bootstrap", "--peer-bind", "[::1]:7000", "--http-bind", "127.0.0.1:8080")
+            .initial()
+            .members()
+            .get(0)
+            .peerAddress());
+
+    TestPki ca = TestPki.ca(tmp.resolve("pki"), "join-ca");
+    KeelServer.Join j =
+        server(
+                "--join",
+                "https://a:8080, https://b:8080",
+                "--admin-token",
+                "admin",
+                "--tls-cert",
+                "n1.crt",
+                "--tls-key",
+                "n1.key",
+                "--tls-ca",
+                ca.caCert().toString(),
+                "--advertise-peer",
+                "n1:7000",
+                "--advertise-client",
+                "n1:8080")
+            .join()
+            .orElseThrow();
+    assertEquals(
+        List.of(URI.create("https://a:8080"), URI.create("https://b:8080")), j.endpoints());
+    assertEquals(Optional.of(ca.caCert()), j.tlsCa(), "the CA is trusted for https:// endpoints");
+
+    for (String[] bad :
+        new String[][] {
+          {},
+          {"--bootstrap", "--members", "n1@h:1@h:2", "--advertise-peer", "h:1"},
+          {"--bootstrap", "--join", "http://a:1"},
+          // The default binds listen on every address, so there is nothing to advertise.
+          {"--bootstrap"},
+          {"--bootstrap", "--advertise-peer", "h:1"},
+          {"--bootstrap", "--advertise-peer", "nonsense", "--advertise-client", "h:2"},
+          {"--bootstrap", "--advertise-peer", "bad host:1", "--advertise-client", "h:2"},
+          {"--join", "http://a:1", "--advertise-peer", "h:1", "--advertise-client", "h:2"},
+          {"--join", "ftp://a:1", "--admin-token", "t", "--advertise-peer", "h:1"},
+          {"--join", "a:1", "--admin-token", "t", "--advertise-peer", "h:1"},
+          {"--join", "http://a b", "--admin-token", "t", "--advertise-peer", "h:1"},
+          {"--join", "http://a:1,https://b:1", "--admin-token", "t", "--advertise-peer", "h:1"},
+          {"--join"},
+        }) {
+      assertThrows(Main.UsageException.class, () -> server(bad), String.join(" ", bad));
+    }
+  }
+
   @Test
   void clientTlsTrustFromTheCaFile() throws Exception {
     TestPki ca = TestPki.ca(tmp.resolve("pki"), "client-ca");
@@ -473,6 +542,11 @@ class MainTest {
                 new String[] {
                   "server",
                   "--join",
+                  "http://10.0.0.1:8080,http://10.0.0.2:8080",
+                  "--admin-token",
+                  "admin",
+                  "--advertise-peer",
+                  "n1.internal:7000",
                   "--http-bind",
                   "127.0.0.1:9",
                   "--log-level",
@@ -483,6 +557,15 @@ class MainTest {
                 1,
                 joinEnv));
     assertTrue(j.initial().isEmpty());
+    KeelServer.Join join = j.join().orElseThrow();
+    assertEquals(
+        List.of(URI.create("http://10.0.0.1:8080"), URI.create("http://10.0.0.2:8080")),
+        join.endpoints());
+    assertEquals("n1.internal:7000", join.peerAddress());
+    assertEquals("127.0.0.1:9", join.clientAddress(), "the bind address when it names one");
+    assertEquals("admin", join.adminToken());
+    assertEquals(Optional.empty(), join.tlsCa());
+    assertTrue(c.join().isEmpty(), "a founding node does not join");
     assertEquals("from a file, long enough", j.secret());
     assertTrue(c.nextSecret().isEmpty(), "no rotation unless asked for");
     KeelServer.Config rotating =

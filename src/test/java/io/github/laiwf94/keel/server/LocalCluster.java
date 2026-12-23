@@ -55,6 +55,9 @@ final class LocalCluster implements AutoCloseable {
   /** Per node: the cluster id it is started with, when it is pinned. */
   final Map<String, String> clusterIds = new java.util.HashMap<>();
 
+  /** Per node: how it joins the cluster, for a node started outside it. */
+  final Map<String, KeelServer.Join> joins = new java.util.HashMap<>();
+
   /** Writes a node lets wait for an answer before it refuses more with 503. */
   int maxPendingWrites = NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES;
 
@@ -135,7 +138,8 @@ final class LocalCluster implements AutoCloseable {
         60_000,
         1_000,
         Log.Level.DEBUG,
-        watches);
+        watches,
+        Optional.ofNullable(joins.get(id)));
   }
 
   KeelServer start(String id) throws IOException {

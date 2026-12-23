@@ -29,6 +29,25 @@ java -jar build/libs/keel-0.1.0.jar server --id n1 \
   --peer-bind 127.0.0.1:7001 --http-bind 127.0.0.1:8081 --data data/n1 --secret "$KEEL_CLUSTER_SECRET"
 ```
 
+A cluster can also start from one node and grow without a shared member list. `--bootstrap` starts a node as a cluster of itself alone. Each further node starts with an empty data directory and `--join` with the client URL of any node (or several, comma-separated) and the cluster's admin token. It calls `POST /v1/join`, which adds it as a learner, and keeps calling until it has caught up and been promoted to voter. Each node advertises its bind addresses, or `--advertise-peer` and `--advertise-client` when it binds `0.0.0.0`. A real run on one machine:
+
+```sh
+export KEEL_SECRET=$(openssl rand -hex 24) KEEL_ADMIN_TOKEN=$(openssl rand -hex 24)
+java -jar build/libs/keel-0.1.0.jar server --id n1 --bootstrap \
+  --peer-bind 127.0.0.1:7001 --http-bind 127.0.0.1:8081 --data data/n1 &
+java -jar build/libs/keel-0.1.0.jar server --id n2 --join http://127.0.0.1:8081 \
+  --peer-bind 127.0.0.1:7002 --http-bind 127.0.0.1:8082 --data data/n2 &
+java -jar build/libs/keel-0.1.0.jar server --id n3 --join http://127.0.0.1:8081 \
+  --peer-bind 127.0.0.1:7003 --http-bind 127.0.0.1:8083 --data data/n3 &
+# n2: {"event":"joining","endpoints":"http://127.0.0.1:8081","peer":"127.0.0.1:7002","client":"127.0.0.1:8082"}
+# n2: {"event":"join_pending","answer":"{\"id\":\"n2\",\"voter\":false,\"waiting_for\":\"it to catch up and be promoted\",...}"}
+# n2: {"event":"joined","via":"http://127.0.0.1:8081","attempts":2}
+$ java -jar build/libs/keel-0.1.0.jar status --endpoints http://127.0.0.1:8082
+{"id":"n2","cluster_id":"f69fdae712d33b568c36e06826b5920f","role":"follower","term":1,"leader":"n1","commit_index":5,"applied_index":5,"last_index":5,"snapshot_index":0,"members":[{"id":"n1","peer":"127.0.0.1:7001","client":"127.0.0.1:8081","voter":true},{"id":"n2","peer":"127.0.0.1:7002","client":"127.0.0.1:8082","voter":true},{"id":"n3","peer":"127.0.0.1:7003","client":"127.0.0.1:8083","voter":true}]}
+```
+
+You can repeat a join safely. A restarted node that already votes does not ask again, and a node that was removed stays out. An id that another member holds at other addresses is refused with 409.
+
 To encrypt traffic between nodes, give every node `--tls-cert node.crt --tls-key node.key --tls-ca ca.crt`: PEM files with the node's certificate chain, its unencrypted PKCS#8 private key (`openssl pkcs8 -topk8 -nocrypt` converts other formats) and the CA certificates it trusts. Peers then speak TLS 1.3 and each must present a valid certificate from that CA; the cluster secret is still checked inside the TLS session. The client API is then served over HTTPS (TLS 1.3) with the same certificate, which must name the host or IP address of the node's client address. All nodes of a cluster must use TLS, or none.
 
 `--tls-scope` (or `KEEL_TLS_SCOPE`) narrows this: `peer` encrypts only node-to-node traffic and serves the client API over plain HTTP, for example behind a proxy that terminates TLS on the same host, and `client` serves HTTPS while peers keep plain TCP with the HMAC frame layer. The default is `all`. Every node must use the same scope. bench/RESULTS.md measures what each costs.
@@ -174,7 +193,7 @@ try (ConfigService.Subscription sub = config.subscribe(now)) {
 }
 ```
 
-Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` and `GET /v1/backup` (all four need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
+Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, `POST /v1/members?id=&peer=&client=`, `POST /v1/join?id=&peer=&client=`, `DELETE /v1/members/{id}` and `POST /v1/leader?to={id}` and `GET /v1/backup` (all five need the admin token), `GET /metrics` in the Prometheus text format, and `GET /healthz`. Set `KEEL_CLIENT_TOKEN` to require a bearer token on the client API and `KEEL_ADMIN_TOKEN` to enable membership changes and leadership transfer.
 
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.
 
@@ -316,7 +335,7 @@ A write is acknowledged only after it is on disk on the leader and on at least o
 
 ## What it does not do
 
-All data lives in memory and is snapshotted to disk, so the data set is bounded by the heap. Snapshots are streamed to and from disk and sent in chunks, so they need no memory beyond a few MiB of buffers and have no size limit of their own. A test wipes a follower under load and replaces it with a server that catches up from a 4 GiB snapshot, with all three nodes in one 256 MiB heap. Writing a snapshot still blocks the node for about a second per GiB of state. Covered log segments are deleted on a thread of their own, so compacting the log pauses the node for a few milliseconds at any log size, though writes are slower while the deletions run (bench/RESULTS.md). Only the leader serves lease reads; a follower serves a linearizable read by asking the leader for a read index. Each session allows 64 writes in flight, and writes in flight together may apply in any order. Without `--tls-cert`, peer traffic is authenticated with HMAC-SHA256 but not encrypted and client traffic is plain HTTP, so run it on a private network. Lease reads assume clock rates differ by less than 25% between nodes; ReadIndex, the default, assumes nothing about clocks. Every founding node must start with the same member list, and a node that loses its disk must rejoin under a new id.
+All data lives in memory and is snapshotted to disk, so the data set is bounded by the heap. Snapshots are streamed to and from disk and sent in chunks, so they need no memory beyond a few MiB of buffers and have no size limit of their own. A test wipes a follower under load and replaces it with a server that catches up from a 4 GiB snapshot, with all three nodes in one 256 MiB heap. Writing a snapshot still blocks the node for about a second per GiB of state. Covered log segments are deleted on a thread of their own, so compacting the log pauses the node for a few milliseconds at any log size, though writes are slower while the deletions run (bench/RESULTS.md). Only the leader serves lease reads; a follower serves a linearizable read by asking the leader for a read index. Each session allows 64 writes in flight, and writes in flight together may apply in any order. Without `--tls-cert`, peer traffic is authenticated with HMAC-SHA256 but not encrypted and client traffic is plain HTTP, so run it on a private network. Lease reads assume clock rates differ by less than 25% between nodes; ReadIndex, the default, assumes nothing about clocks. Founding nodes started with `--members` must all be given the same list (a cluster started with `--bootstrap` and grown with `--join` needs none), and a node that loses its disk must rejoin under a new id.
 
 docs/DESIGN.md explains the design, the reasons behind it, the failure modes and the trade-offs in detail.
 

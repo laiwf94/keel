@@ -14,6 +14,7 @@ import io.github.laiwf94.keel.obs.Json;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Member;
+import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.replica.Outcome;
 import io.github.laiwf94.keel.storage.Backup;
 import java.io.BufferedOutputStream;
@@ -62,6 +63,7 @@ import java.util.regex.Pattern;
  * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq [/ Keel-Acked] headers
  * GET    /v1/status
  * GET    /v1/members         POST /v1/members?id=&amp;peer=&amp;client=   DELETE /v1/members/{id}
+ * POST   /v1/join?id=&amp;peer=&amp;client=   adds a server as a learner and answers once it votes
  * POST   /v1/leader[?to=id]  hands leadership to {@code id}, or to the most caught-up voter
  * GET    /v1/backup          streams a backup at a ReadIndex-confirmed index (admin token)
  * GET    /metrics            GET /healthz
@@ -478,6 +480,11 @@ public final class HttpApi implements AutoCloseable {
       requireMethod(method, "POST");
       authorizeAdmin(ex);
       return addMember(ex);
+    }
+    if (path.equals("/v1/join")) {
+      requireMethod(method, "POST");
+      authorizeAdmin(ex);
+      return join(ex);
     }
     if (path.startsWith("/v1/members/")) {
       requireMethod(method, "DELETE");
@@ -1456,19 +1463,111 @@ public final class HttpApi implements AutoCloseable {
   }
 
   private Response addMember(HttpExchange ex) throws BadRequest {
+    return membershipOutcome(ex, await(loop.addServer(learnerFromQuery(ex))));
+  }
+
+  private static Member learnerFromQuery(HttpExchange ex) throws BadRequest {
     Map<String, String> q = query(ex);
-    Member m;
     try {
-      m =
-          new Member(
-              q.getOrDefault("id", ""),
-              q.getOrDefault("peer", ""),
-              q.getOrDefault("client", ""),
-              false);
+      return new Member(
+          q.getOrDefault("id", ""),
+          q.getOrDefault("peer", ""),
+          q.getOrDefault("client", ""),
+          false);
     } catch (IllegalArgumentException e) {
       throw new BadRequest(400, e.getMessage());
     }
-    return membershipOutcome(ex, await(loop.addServer(m)));
+  }
+
+  /** How often {@code POST /v1/join} looks again while it waits for the server to be promoted. */
+  static final long JOIN_POLL_MS = 10;
+
+  /**
+   * {@code POST /v1/join}: makes a server a voter, adding it as a learner first if it is not a
+   * member. Unlike {@code POST /v1/members} it may be repeated: a server already in the
+   * configuration with the same addresses is not added again. Adding it is answered with 202 as
+   * soon as the change commits, since a new node finds its peers in the answer's member list; a
+   * repeat is answered once the server is a voter in a committed configuration (200), or after the
+   * request timeout with what it still waits for (202), so the caller asks again. Changes another
+   * server's join or a leadership transfer has in progress are waited out the same way. An id that
+   * is a member at other addresses gets 409: it belongs to another server, and the caller must pick
+   * a new one.
+   */
+  private Response join(HttpExchange ex) throws BadRequest {
+    Member m = learnerFromQuery(ex);
+    long deadline = System.nanoTime() + opts.requestTimeout().toNanos();
+    while (true) {
+      NodeStatus s = loop.status();
+      if (s.role() != RaftNode.Role.LEADER) {
+        return redirect(ex, s.leader().isEmpty() ? Optional.empty() : Optional.of(s.leader()));
+      }
+      String waiting;
+      Optional<Member> current = s.config().member(m.id());
+      if (current.isPresent()) {
+        Member c = current.get();
+        if (!c.peerAddress().equals(m.peerAddress())
+            || !c.clientAddress().equals(m.clientAddress())) {
+          return Response.error(
+              409,
+              m.id()
+                  + " is already a member with peer "
+                  + c.peerAddress()
+                  + " and client "
+                  + c.clientAddress()
+                  + "; a new server needs a new id");
+        }
+        if (c.voter() && s.commitIndex() >= s.configIndex()) {
+          return Response.json(200, joinJson(s, m.id(), true, null));
+        }
+        waiting = c.voter() ? "its promotion to commit" : "it to catch up and be promoted";
+      } else {
+        long leftMs = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+        Outcome o;
+        try {
+          o = loop.addServer(m).get(leftMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+          return Response.json(202, joinJson(s, m.id(), false, "its addition to commit"))
+              .with("Retry-After", "1");
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new BadRequest(503, "interrupted");
+        } catch (ExecutionException e) {
+          throw new IllegalStateException(e.getCause());
+        }
+        if (o instanceof Outcome.Applied) {
+          // Answer at once: a node with an empty directory finds its peers in this member list,
+          // and cannot catch up, so cannot be promoted, before it has it.
+          return Response.json(
+                  202, joinJson(loop.status(), m.id(), false, "it to catch up and be promoted"))
+              .with("Retry-After", "1");
+        }
+        if (!(o instanceof Outcome.Rejected r)) {
+          return failedWrite(ex, o);
+        }
+        // Another change, or a leadership transfer, is under way; it ends on its own.
+        waiting = r.reason();
+      }
+      if (System.nanoTime() >= deadline) {
+        return Response.json(202, joinJson(s, m.id(), false, waiting)).with("Retry-After", "1");
+      }
+      try {
+        Thread.sleep(JOIN_POLL_MS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new BadRequest(503, "interrupted");
+      }
+    }
+  }
+
+  private Map<String, Object> joinJson(NodeStatus s, String id, boolean voter, String waiting) {
+    Map<String, Object> m = fields("id", id, "voter", voter);
+    if (waiting != null) {
+      m.put("waiting_for", waiting);
+    }
+    m.put("cluster_id", clusterId.get().orElse(null));
+    m.put("config_index", s.configIndex());
+    m.put("members", membersJson(s));
+    return m;
   }
 
   private Map<String, Object> statusJson() {
@@ -1488,7 +1587,11 @@ public final class HttpApi implements AutoCloseable {
   }
 
   private List<Map<String, Object>> membersJson() {
-    return loop.status().config().members().stream()
+    return membersJson(loop.status());
+  }
+
+  private static List<Map<String, Object>> membersJson(NodeStatus s) {
+    return s.config().members().stream()
         .map(
             mem -> {
               Map<String, Object> m = new LinkedHashMap<>();

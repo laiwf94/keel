@@ -409,6 +409,18 @@ public final class KeelClient implements AutoCloseable {
     return text(call("POST", "/v1/members" + q, null, List.of(), 0));
   }
 
+  /**
+   * Asks the cluster to make a server a voter, adding it as a learner first if it is not a member;
+   * needs the admin token. Safe to repeat. Returns the answer's JSON: {@code "voter":true} once the
+   * server votes in a committed configuration, or {@code "voter":false} with {@code waiting_for}
+   * when the cluster's request timeout passed first, in which case the caller asks again.
+   */
+  public String join(String id, String peer, String client)
+      throws KeelException, InterruptedException {
+    String q = "?id=" + encode(id) + "&peer=" + encode(peer) + "&client=" + encode(client);
+    return text(call("POST", "/v1/join" + q, null, List.of(), 202));
+  }
+
   /** Removes a server; needs the admin token. Returns the new member list as JSON. */
   public String removeMember(String id) throws KeelException, InterruptedException {
     return text(call("DELETE", "/v1/members/" + encode(id), null, List.of(), 0));

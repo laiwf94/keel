@@ -503,7 +503,8 @@ public final class NodeLoop implements AutoCloseable {
             replica.appliedIndex(),
             s.lastIndex(),
             s.snapshotIndex(),
-            node.config());
+            node.config(),
+            node.configIndex());
     status = next;
     if (prev == null) {
       log.info(

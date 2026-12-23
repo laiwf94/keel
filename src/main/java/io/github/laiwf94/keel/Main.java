@@ -49,7 +49,11 @@ public final class Main {
       """
       usage: keel <command> [options]
 
-        server                     run a node (options or KEEL_* environment variables)
+        server                     run a node (options or KEEL_* environment variables):
+                                   --members id@peer@client,... on every founding node, or
+                                   --bootstrap for a cluster of this node alone, or
+                                   --join http://h:p,... --admin-token T to join a running one
+                                   (--advertise-peer, --advertise-client: where others reach it)
         put <key> <value>          write a value (--ttl 30s to make it expire)
         get <key>                  read a value (--consistency linearizable|lease|stale)
         delete <key>               delete a key
@@ -106,7 +110,7 @@ public final class Main {
         String a = argv[i];
         if (a.startsWith("--")) {
           String name = a.substring(2);
-          if (name.equals("join")
+          if (name.equals("bootstrap")
               || name.equals("keys-only")
               || name.equals("ignore-setup")
               || name.equals("spread")) {
@@ -256,12 +260,50 @@ public final class Main {
     } catch (IllegalArgumentException e) {
       throw new UsageException(e.getMessage());
     }
-    boolean join = Boolean.parseBoolean(a.get("join", "false"));
+    boolean bootstrap = Boolean.parseBoolean(a.get("bootstrap", "false"));
+    Optional<String> joinSpec = a.get("join");
+    Optional<String> membersSpec = a.get("members");
+    if ((bootstrap ? 1 : 0) + (joinSpec.isPresent() ? 1 : 0) + (membersSpec.isPresent() ? 1 : 0)
+        != 1) {
+      throw new UsageException(
+          "give exactly one of --members (every founding node), --bootstrap (a cluster of this"
+              + " node alone) or --join URL,... (join a running cluster)");
+    }
+    InetSocketAddress peerBind = bind(a.get("peer-bind", "0.0.0.0:7000"), "peer-bind");
+    InetSocketAddress httpBind = bind(a.get("http-bind", "0.0.0.0:8080"), "http-bind");
     Configuration initial = Configuration.EMPTY;
-    if (!join) {
-      initial = parseMembers(a.require("members"));
+    Optional<KeelServer.Join> join = Optional.empty();
+    if (membersSpec.isPresent()) {
+      initial = parseMembers(membersSpec.get());
       if (!initial.contains(id)) {
         throw new UsageException("--members must include this node (" + id + ")");
+      }
+    } else {
+      String peer = advertised(a, "advertise-peer", "peer-bind", "0.0.0.0:7000");
+      String client = advertised(a, "advertise-client", "http-bind", "0.0.0.0:8080");
+      Member self;
+      try {
+        self = new Member(id, peer, client, true);
+      } catch (IllegalArgumentException e) {
+        throw new UsageException(e.getMessage());
+      }
+      if (bootstrap) {
+        initial = new Configuration(List.of(self));
+      } else {
+        List<URI> endpoints = endpoints(joinSpec.get(), "join");
+        Optional<String> adminToken = a.get("admin-token");
+        if (adminToken.isEmpty()) {
+          throw new UsageException("--join needs --admin-token, the cluster's admin token");
+        }
+        boolean https = "https".equals(endpoints.get(0).getScheme());
+        join =
+            Optional.of(
+                new KeelServer.Join(
+                    endpoints,
+                    peer,
+                    client,
+                    adminToken.get(),
+                    https ? a.get("tls-ca").map(Path::of) : Optional.empty()));
       }
     }
     String secret = a.get("secret").orElse(null);
@@ -327,8 +369,8 @@ public final class Main {
     return new KeelServer.Config(
         id,
         Path.of(a.get("data", "data/" + id)),
-        bind(a.get("peer-bind", "0.0.0.0:7000"), "peer-bind"),
-        bind(a.get("http-bind", "0.0.0.0:8080"), "http-bind"),
+        peerBind,
+        httpBind,
         initial,
         a.get("cluster-name", "keel"),
         clusterId,
@@ -347,7 +389,50 @@ public final class Main {
         a.duration("session-timeout", "10m").toMillis(),
         a.integer("max-sessions", 100_000),
         level,
-        KeelServer.Watches.DEFAULTS);
+        KeelServer.Watches.DEFAULTS,
+        join);
+  }
+
+  /**
+   * The address other nodes or clients reach a bound port at: {@code --advertise-peer} or {@code
+   * --advertise-client}, else the bind address itself unless it listens on every address.
+   */
+  static String advertised(Args a, String flag, String bindFlag, String bindDefault)
+      throws UsageException {
+    Optional<String> v = a.get(flag);
+    if (v.isPresent()) {
+      bind(v.get(), flag);
+      return v.get();
+    }
+    String spec = a.get(bindFlag, bindDefault);
+    InetSocketAddress bound = bind(spec, bindFlag);
+    if (bound.getAddress() == null || bound.getAddress().isAnyLocalAddress()) {
+      throw new UsageException(
+          "--" + flag + " is needed: --" + bindFlag + " does not name one address to advertise");
+    }
+    return spec;
+  }
+
+  /** Parses a comma-separated list of {@code http://} or {@code https://} base URLs. */
+  static List<URI> endpoints(String spec, String flag) throws UsageException {
+    List<URI> out = new ArrayList<>();
+    for (String part : spec.split(",", -1)) {
+      URI u;
+      try {
+        u = URI.create(part.trim());
+      } catch (IllegalArgumentException e) {
+        throw new UsageException("--" + flag + ": not a URL: " + part);
+      }
+      if (!("http".equals(u.getScheme()) || "https".equals(u.getScheme()))
+          || u.getRawAuthority() == null) {
+        throw new UsageException("--" + flag + ": expected http://host:port, got " + part);
+      }
+      out.add(u);
+    }
+    if (out.stream().map(URI::getScheme).distinct().count() != 1) {
+      throw new UsageException("--" + flag + ": endpoints must be all http:// or all https://");
+    }
+    return out;
   }
 
   private static NodeLoop.Settings loopSettings(int tickMs, int maxPendingWrites)

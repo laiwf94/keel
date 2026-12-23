@@ -48,6 +48,21 @@ class MembershipTest {
   }
 
   @Test
+  void aSingleVoterPromotesALearnerOnceItCatchesUp() {
+    TestCluster c = new TestCluster(1, 53);
+    RaftNode leader = c.awaitLeader();
+    for (int i = 0; i < 20; i++) {
+      leader.propose(ReplicationTest.cmd("c" + i));
+    }
+    c.flush();
+    RaftNode n2 = join(c, "n2");
+    leader.addServer(member("n2"));
+    c.ticks(20);
+    assertTrue(leader.config().isVoter("n2"), "learner was not promoted");
+    assertEquals(leader.log().lastIndex(), n2.log().lastIndex());
+  }
+
+  @Test
   void oneChangeAtATime() {
     TestCluster c = new TestCluster(3, 52);
     RaftNode leader = c.awaitLeader();
