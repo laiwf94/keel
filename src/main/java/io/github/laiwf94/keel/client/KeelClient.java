@@ -8,6 +8,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -421,6 +423,47 @@ public final class KeelClient implements AutoCloseable {
     return text(call("POST", "/v1/join" + q, null, List.of(), 202));
   }
 
+  /** The raw JSON of {@code GET /v1/members} from the current node. */
+  public String members() throws KeelException, InterruptedException {
+    return text(call("GET", "/v1/members", null, List.of(), 0));
+  }
+
+  /**
+   * Hands leadership to {@code to}, or to the most caught-up voter if it is empty; needs the admin
+   * token. Returns the answer's JSON with the new {@code leader}, its {@code term} and the {@code
+   * previous} leader. Naming a node is safe to repeat: a node asked to hand over to itself answers
+   * that it leads.
+   */
+  public String transferLeader(Optional<String> to) throws KeelException, InterruptedException {
+    String q = to.map(id -> "?to=" + encode(id)).orElse("");
+    return text(call("POST", "/v1/leader" + q, null, List.of(), 0));
+  }
+
+  /**
+   * Streams {@code GET /v1/backup} into {@code file}, replacing whatever it held; needs the admin
+   * token. Only a 200 answer is written to the file, so it never holds an error message, and an
+   * attempt cut short is started again from the beginning until {@link Options#retryFor} runs out.
+   * The bytes are not checked here: {@code Backup.verify} does that. Returns the backup's index.
+   */
+  public long backup(Path file) throws KeelException, InterruptedException {
+    HttpResponse.BodyHandler<byte[]> toFile =
+        info ->
+            info.statusCode() == 200
+                ? HttpResponse.BodySubscribers.mapping(
+                    HttpResponse.BodySubscribers.ofFile(
+                        file,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING),
+                    written -> new byte[0])
+                : HttpResponse.BodySubscribers.ofByteArray();
+    HttpResponse<byte[]> r = call("GET", "/v1/backup", null, List.of(), 0, toFile);
+    return r.headers()
+        .firstValueAsLong("Keel-Backup-Index")
+        .orElseThrow(
+            () -> new KeelException("the backup answer has no Keel-Backup-Index", 200, false));
+  }
+
   /** Removes a server; needs the admin token. Returns the new member list as JSON. */
   public String removeMember(String id) throws KeelException, InterruptedException {
     return text(call("DELETE", "/v1/members/" + encode(id), null, List.of(), 0));
@@ -525,6 +568,21 @@ public final class KeelClient implements AutoCloseable {
   private HttpResponse<byte[]> call(
       String method, String path, byte[] body, List<String> headers, int alsoOk)
       throws KeelException, InterruptedException {
+    return call(method, path, body, headers, alsoOk, HttpResponse.BodyHandlers.ofByteArray());
+  }
+
+  /**
+   * {@link #call(String, String, byte[], List, int)} with the body read by {@code handler}, which
+   * must give the body as bytes for every answer but the ones that end the call.
+   */
+  private HttpResponse<byte[]> call(
+      String method,
+      String path,
+      byte[] body,
+      List<String> headers,
+      int alsoOk,
+      HttpResponse.BodyHandler<byte[]> handler)
+      throws KeelException, InterruptedException {
     long deadline = System.nanoTime() + opts.retryFor().toNanos();
     long backoffMs = 10;
     String lastError = "no attempt made";
@@ -546,7 +604,7 @@ public final class KeelClient implements AutoCloseable {
       }
       HttpResponse<byte[]> r;
       try {
-        r = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+        r = http.send(b.build(), handler);
       } catch (HttpTimeoutException e) {
         count(0);
         lastError = "timed out talking to " + at;

@@ -23,12 +23,17 @@ import io.github.laiwf94.keel.storage.Backup;
 import io.github.laiwf94.keel.storage.StorageException;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -67,8 +72,13 @@ public final class Main {
         watch <key> | watch --prefix P
                                    print changes as "version put|delete key [value]" lines,
                                    resuming after a lost node (--from VERSION, --count N)
-        status                     show the node's view of the cluster
+        status                     show the node's view of the cluster as JSON
+        members [list]             list the members as JSON
         members add <id> <peer> <client> | members remove <id>
+                                   add a server as a learner, or remove a member
+        transfer                   hand leadership to --to ID, or to the most caught-up voter
+        backup <file>              stream a backup of the live cluster from any node into a new
+                                   file, written only once it is whole and its SHA-256 checks
         restore <backup-file>      write a data directory for a new single-node cluster from a
                                    backup (--id, --members with this one node, --data, optional
                                    --cluster-id, --session-timeout, --max-sessions)
@@ -86,7 +96,11 @@ public final class Main {
                                    from another machine or with other settings)
 
       client options: --endpoints http://h:p,...  --token T  (or KEEL_ENDPOINTS, KEEL_TOKEN)
+                      --admin-token T  for members add|remove, transfer and backup
+                                       (KEEL_ADMIN_TOKEN)
                       --tls-ca ca.crt  trust only this CA for https:// endpoints (KEEL_TLS_CA)
+                      --timeout D, --retry-for D  per attempt and in all (2s and 10s; 30s and
+                                       60s for transfer and backup)
       """;
 
   /** Command-line problems: printed with the usage and exit code 2. */
@@ -175,8 +189,9 @@ public final class Main {
       Args a = new Args(argv, 1, env);
       return switch (argv[0]) {
         case "server" -> server(a, out);
-        case "put", "get", "delete", "status", "members", "scan", "txn", "watch" ->
+        case "put", "get", "delete", "status", "members", "scan", "txn", "watch", "transfer" ->
             client(argv[0], a, out, err);
+        case "backup" -> backup(a, out);
         case "restore" -> restore(a, out);
         case "load" -> Workloads.load(a, out);
         case "verify" -> Workloads.verify(a, out);
@@ -568,10 +583,89 @@ public final class Main {
   }
 
   /**
+   * {@code keel backup <file>}: streams a backup from any node into a temporary file beside {@code
+   * file}, checks it whole against its manifest and SHA-256, syncs it and renames it into place, so
+   * {@code file} appears only once it holds a complete backup that checks. An existing file is
+   * never written over.
+   */
+  private static int backup(Args a, PrintStream out)
+      throws UsageException, KeelException, InterruptedException, IOException {
+    if (a.positional.size() != 1) {
+      throw new UsageException("usage: keel backup <file> --admin-token T");
+    }
+    Path target = Path.of(a.positional.get(0));
+    if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException(target + " already exists; a backup never replaces a file");
+    }
+    Path parent = target.toAbsolutePath().getParent();
+    try (KeelClient c =
+        new KeelClient(clientOptions(a, a.get("admin-token"), LONG_TIMEOUT, LONG_RETRY))) {
+      Files.createDirectories(parent);
+      Path partial = Files.createTempFile(parent, "." + target.getFileName() + ".", ".partial");
+      boolean placed = false;
+      try {
+        long index = c.backup(partial);
+        Backup.Verified v;
+        try (InputStream in = Files.newInputStream(partial)) {
+          v = Backup.verify(in);
+        } catch (CodecException e) {
+          throw new IOException(
+              "the backup from " + c.current() + " does not check: " + e.getMessage(), e);
+        }
+        Backup.Manifest m = v.manifest();
+        if (m.index() != index) {
+          throw new IOException(
+              "the backup holds index " + m.index() + " but was announced at " + index);
+        }
+        try (FileChannel ch = FileChannel.open(partial, StandardOpenOption.WRITE)) {
+          ch.force(true);
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+          throw new IOException(target + " appeared meanwhile; a backup never replaces a file");
+        }
+        Files.move(partial, target, StandardCopyOption.ATOMIC_MOVE);
+        placed = true;
+        try (FileChannel ch = FileChannel.open(parent, StandardOpenOption.READ)) {
+          ch.force(true);
+        }
+        out.println(
+            "backup of cluster "
+                + (m.clusterId().isEmpty() ? "(unknown)" : m.clusterId())
+                + " from "
+                + m.node()
+                + " at index "
+                + m.index()
+                + " term "
+                + m.term()
+                + ", sha256 "
+                + v.sha256());
+        out.println("wrote " + Files.size(target) + " bytes to " + target);
+        return 0;
+      } finally {
+        if (!placed) {
+          Files.deleteIfExists(partial);
+        }
+      }
+    }
+  }
+
+  /** Per-attempt and overall deadlines for commands that wait on the cluster: transfer, backup. */
+  private static final String LONG_TIMEOUT = "30s";
+
+  private static final String LONG_RETRY = "60s";
+
+  /**
    * Client settings from the flags. With {@code --tls-ca}, {@code https://} endpoints are trusted
    * only if their certificate comes from that CA; without it, from the JDK's default CAs.
    */
   static KeelClient.Options clientOptions(Args a, Optional<String> token)
+      throws UsageException, IOException {
+    return clientOptions(a, token, "2s", "10s");
+  }
+
+  /** {@link #clientOptions(Args, Optional)} with other defaults for the two deadlines. */
+  static KeelClient.Options clientOptions(
+      Args a, Optional<String> token, String timeout, String retryFor)
       throws UsageException, IOException {
     List<URI> endpoints = new ArrayList<>();
     for (String e : a.get("endpoints", "http://127.0.0.1:8080").split(",", -1)) {
@@ -591,7 +685,7 @@ public final class Main {
             : Optional.empty();
     try {
       return new KeelClient.Options(
-          endpoints, token, a.duration("timeout", "2s"), a.duration("retry-for", "10s"), tls);
+          endpoints, token, a.duration("timeout", timeout), a.duration("retry-for", retryFor), tls);
     } catch (IllegalArgumentException e) {
       throw new UsageException(e.getMessage());
     }
@@ -600,8 +694,15 @@ public final class Main {
   private static int client(String cmd, Args a, PrintStream out, PrintStream err)
       throws UsageException, KeelException, InterruptedException, IOException {
     List<String> p = a.positional;
-    boolean admin = cmd.equals("members") && !p.isEmpty() && !p.get(0).equals("list");
-    try (KeelClient c = client(a, admin ? a.get("admin-token") : a.get("token"))) {
+    boolean admin =
+        cmd.equals("transfer")
+            || (cmd.equals("members") && !p.isEmpty() && !p.get(0).equals("list"));
+    Optional<String> token = admin ? a.get("admin-token") : a.get("token");
+    KeelClient.Options options =
+        cmd.equals("transfer")
+            ? clientOptions(a, token, LONG_TIMEOUT, LONG_RETRY)
+            : clientOptions(a, token);
+    try (KeelClient c = new KeelClient(options)) {
       switch (cmd) {
         case "put" -> {
           need(p, 2, "put <key> <value>");
@@ -641,8 +742,25 @@ public final class Main {
           out.println("deleted version " + c.delete(p.get(0)));
         }
         case "status" -> out.println(c.status().trim());
+        case "transfer" -> {
+          if (!p.isEmpty()) {
+            throw new UsageException("usage: keel transfer [--to ID]");
+          }
+          Optional<String> to = Optional.ofNullable(a.flags.get("to"));
+          if (to.isPresent()) {
+            try {
+              Member.validateId(to.get());
+            } catch (IllegalArgumentException e) {
+              throw new UsageException("--to: " + e.getMessage());
+            }
+          }
+          out.println(c.transferLeader(to).trim());
+        }
         default -> {
-          need(p, 1, "members add|remove ...");
+          if (p.isEmpty() || (p.get(0).equals("list") && p.size() == 1)) {
+            out.println(c.members().trim());
+            return 0;
+          }
           switch (p.get(0)) {
             case "add" -> {
               need(p, 4, "members add <id> <peer-host:port> <client-host:port>");
@@ -652,7 +770,8 @@ public final class Main {
               need(p, 2, "members remove <id>");
               out.println(c.removeMember(p.get(1)).trim());
             }
-            default -> throw new UsageException("members add|remove");
+            default ->
+                throw new UsageException("usage: keel members [list] | add ... | remove ...");
           }
         }
       }

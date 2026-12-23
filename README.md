@@ -230,6 +230,22 @@ $ java -jar build/libs/keel-0.1.0.jar restore partial.backup --id r2 --members r
 keel: refusing partial.backup: truncated input: 218 snapshot bytes expected
 ```
 
+The command line covers the admin API, so none of this needs curl. `keel members` lists the members, `keel members add` and `keel members remove` change them, `keel transfer` moves leadership (`--to ID`, or the most caught-up voter), and `keel backup <file>` streams a backup from whichever node `--endpoints` names first. Every command but `members` with no arguments needs the admin token (`--admin-token` or `KEEL_ADMIN_TOKEN`). `keel backup` writes to a temporary file beside the target and checks the whole download against its manifest and SHA-256 before it syncs it and renames it into place, so the file appears only once it holds a backup that `keel restore` will take; it never writes over an existing file, and the file is readable by its owner only. Transfer and backup wait up to 30 s for each attempt and 60 s in all (`--timeout`, `--retry-for`). On a three-node cluster after 30 writes:
+
+```sh
+$ keel members
+{"members":[{"id":"n1","peer":"127.0.0.1:7301","client":"127.0.0.1:8381","voter":true},{"id":"n2","peer":"127.0.0.1:7302","client":"127.0.0.1:8382","voter":true},{"id":"n3","peer":"127.0.0.1:7303","client":"127.0.0.1:8383","voter":true}]}
+$ keel transfer --to n2
+{"leader":"n2","term":2,"previous":"n3"}
+$ keel transfer
+{"leader":"n1","term":3,"previous":"n2"}
+$ keel backup backups/keel.backup --endpoints http://127.0.0.1:8382
+backup of cluster feb0e2e9c1474cb8ed28851de26c6d32 from n2 at index 33 term 3, sha256 3cd2f5bdaa51d8661fbe630ebfbfba5c80c64dee7cd7a9dafb14d328abaea6d0
+wrote 2918 bytes to backups/keel.backup
+$ keel backup backups/keel.backup
+keel: backups/keel.backup already exists; a backup never replaces a file
+```
+
 ## What happens when things break
 
 A write is acknowledged only after a majority of nodes has it on disk, so losing any minority of nodes loses no acknowledged write. When the leader dies, the others elect a new one within one election timeout (250 to 500 ms by default) and the client retries there. A leader cut off from the majority stops accepting writes within an election timeout and never serves a linearizable read; its uncommitted writes are discarded when the partition heals. A write whose fate is unknown, because the leader changed or the request timed out, is reported as such (503 or 504), never as a success or a failure, and retrying it under the same session is safe. A torn final write to the log is cut off on restart; corruption anywhere else stops the node rather than silently dropping data.

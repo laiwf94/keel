@@ -1,6 +1,7 @@
 package io.github.laiwf94.keel;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -74,7 +75,7 @@ class MainTest {
       assertEquals(1, run(env, "members", "remove", "n9", "--admin-token", "wrong"));
       assertTrue(err().contains("invalid token"), err());
       assertEquals(2, run(env, "members", "rename"));
-      assertEquals(2, run(env, "members"));
+      assertEquals(2, run(env, "members", "list", "n1"));
       assertEquals(2, run(env, "put", "only-key"));
 
       Path log = tmp.resolve("acked.log");
@@ -681,6 +682,160 @@ class MainTest {
           Main.UsageException.class,
           () -> Main.serverConfig(new Main.Args(argv, 1, env)),
           String.join(" ", bad));
+    }
+  }
+
+  /**
+   * The admin commands against three nodes: list the members, move leadership with and without a
+   * target, and back up from a follower into a file that checks, restores and is never replaced.
+   */
+  @Test
+  void membersTransferAndBackupCommands() throws Exception {
+    try (ClusterAccess c = new ClusterAccess(tmp.resolve("c"), 3).tokens("cli", "adm").startAll()) {
+      String leader = c.leaderId();
+      Map<String, String> env = Map.of("KEEL_ENDPOINTS", c.endpoints(), "KEEL_TOKEN", "cli");
+      for (String[] list : new String[][] {{"members"}, {"members", "list"}}) {
+        assertEquals(0, run(env, list), err());
+        assertTrue(out().startsWith("{\"members\":["), out());
+        for (String id : c.ids()) {
+          assertTrue(out().contains("\"id\":\"" + id + "\""), out());
+        }
+        assertEquals(1, out().lines().count(), out());
+      }
+      assertEquals(1, run(Map.of("KEEL_ENDPOINTS", c.endpoints()), "members"));
+      assertTrue(err().contains("token"), err());
+
+      // Leadership moves to the node named, and naming the leader again changes nothing.
+      String target = c.ids().stream().filter(id -> !id.equals(leader)).sorted().findFirst().get();
+      Map<String, String> admin =
+          Map.of("KEEL_ENDPOINTS", c.endpoints(), "KEEL_ADMIN_TOKEN", "adm");
+      assertEquals(0, run(admin, "transfer", "--to", target), err());
+      assertTrue(out().contains("\"leader\":\"" + target + "\""), out());
+      assertTrue(out().contains("\"previous\":\"" + leader + "\""), out());
+      assertEquals(target, c.leaderId());
+      assertEquals(0, run(admin, "transfer", "--to", target), err());
+      assertTrue(out().contains("\"leader\":\"" + target + "\""), out());
+      // Without --to, the most caught-up voter takes over from it.
+      assertEquals(0, run(admin, "transfer"), err());
+      assertFalse(out().contains("\"leader\":\"" + target + "\""), out());
+      assertTrue(out().contains("\"previous\":\"" + target + "\""), out());
+      assertEquals(1, run(admin, "transfer", "--to", "n7"));
+      assertTrue(err().contains("not a voter"), err());
+      assertEquals(1, run(env, "transfer", "--admin-token", "wrong"));
+      assertTrue(err().contains("invalid token"), err());
+      assertEquals(2, run(admin, "transfer", "n2"));
+      assertEquals(2, run(admin, "transfer", "--to", "no spaces"));
+
+      for (int i = 0; i < 25; i++) {
+        assertEquals(0, run(env, "put", "k" + i, "v" + i));
+      }
+      String newLeader = c.leaderId();
+      String follower =
+          c.ids().stream().filter(id -> !id.equals(newLeader)).sorted().findFirst().get();
+      Path dir = tmp.resolve("backups");
+      Path file = dir.resolve("keel.backup");
+      Map<String, String> fromFollower =
+          Map.of("KEEL_ENDPOINTS", c.url(follower), "KEEL_ADMIN_TOKEN", "adm");
+      assertEquals(0, run(fromFollower, "backup", file.toString()), err());
+      List<String> lines = out().lines().toList();
+      assertEquals(2, lines.size(), out());
+      assertTrue(lines.get(0).startsWith("backup of cluster "), out());
+      assertTrue(lines.get(0).contains(" from " + follower + " at index "), out());
+      assertEquals("wrote " + Files.size(file) + " bytes to " + file, lines.get(1));
+      String sha = lines.get(0).substring(lines.get(0).lastIndexOf(' ') + 1);
+      try (var in = Files.newInputStream(file)) {
+        assertEquals(sha, io.github.laiwf94.keel.storage.Backup.verify(in).sha256());
+      }
+      assertEquals(List.of(file), listDir(dir), "no partial file is left behind");
+
+      // The file restores into a node holding every key written before the backup.
+      assertEquals(
+          0,
+          run(
+              Map.of(),
+              "restore",
+              file.toString(),
+              "--id",
+              "r1",
+              "--members",
+              "r1@127.0.0.1:1@127.0.0.1:2",
+              "--data",
+              tmp.resolve("restored").toString()));
+      assertTrue(out().contains("restored 25 keys"), out());
+
+      // An existing file is never replaced, and a refused backup leaves nothing.
+      byte[] before = Files.readAllBytes(file);
+      assertEquals(1, run(fromFollower, "backup", file.toString()));
+      assertTrue(err().contains("already exists"), err());
+      assertArrayEquals(before, Files.readAllBytes(file));
+      Path other = dir.resolve("other.backup");
+      assertEquals(1, run(env, "backup", other.toString(), "--admin-token", "wrong"));
+      assertTrue(err().contains("invalid token"), err());
+      assertEquals(List.of(file), listDir(dir));
+      assertEquals(2, run(fromFollower, "backup"));
+      assertEquals(2, run(fromFollower, "backup", "a", "b"));
+    }
+  }
+
+  /** A server that answers every request with a 200, the given body and Keel-Backup-Index. */
+  static com.sun.net.httpserver.HttpServer fakeBackupServer(byte[] body, long index)
+      throws IOException {
+    var server =
+        com.sun.net.httpserver.HttpServer.create(
+            new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), 0);
+    server.createContext(
+        "/",
+        ex -> {
+          ex.getResponseHeaders().set("Keel-Backup-Index", Long.toString(index));
+          ex.sendResponseHeaders(200, body.length);
+          try (var o = ex.getResponseBody()) {
+            o.write(body);
+          }
+        });
+    server.start();
+    return server;
+  }
+
+  @Test
+  void backupRefusesWhatDoesNotCheck() throws Exception {
+    byte[] good = RestoreTest.backupBytes();
+    byte[] flipped = good.clone();
+    flipped[good.length / 2] ^= 1;
+    Path dir = tmp.resolve("b");
+    Files.createDirectories(dir);
+    Object[][] cases = {
+      {flipped, 40L, "does not check"},
+      {java.util.Arrays.copyOf(good, good.length - 5), 40L, "does not check"},
+      {good, 39L, "holds index 40 but was announced at 39"},
+    };
+    for (Object[] k : cases) {
+      var server = fakeBackupServer((byte[]) k[0], (Long) k[1]);
+      try {
+        Map<String, String> env =
+            Map.of("KEEL_ENDPOINTS", "http://127.0.0.1:" + server.getAddress().getPort());
+        assertEquals(1, run(env, "backup", dir.resolve("x.backup").toString()), (String) k[2]);
+        assertTrue(err().contains((String) k[2]), err());
+        assertEquals(List.of(), listDir(dir), "nothing is left after a refused backup");
+      } finally {
+        server.stop(0);
+      }
+    }
+    var server = fakeBackupServer(good, 40);
+    try {
+      Map<String, String> env =
+          Map.of("KEEL_ENDPOINTS", "http://127.0.0.1:" + server.getAddress().getPort());
+      Path nested = dir.resolve("new/dir/ok.backup");
+      assertEquals(0, run(env, "backup", nested.toString()), err());
+      assertTrue(out().startsWith("backup of cluster old from n2 at index 40 term 3, sha256 "));
+      assertArrayEquals(good, Files.readAllBytes(nested));
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  static List<Path> listDir(Path dir) throws IOException {
+    try (var s = Files.list(dir)) {
+      return s.sorted().toList();
     }
   }
 
