@@ -96,20 +96,14 @@ public final class Restore {
       checked = Backup.verify(in);
     }
     Backup.Manifest manifest = checked.manifest();
-    if (manifest.index() == 0) {
-      throw new StorageException(
-          "the backup holds no committed entry, so there is nothing to restore");
-    }
+    requireEntries(manifest);
     String newId = clusterId.orElseGet(Restore::randomId);
     if (newId.equals(manifest.clusterId())) {
       throw new StorageException(
           "the restored cluster needs a new id, not the backed-up cluster's " + newId);
     }
 
-    Backup.Verified replayed = replay(backup, machine);
-    if (!replayed.sha256().equals(checked.sha256())) {
-      throw new StorageException(backup + " changed while it was being restored");
-    }
+    replayChecked(backup, machine, checked);
 
     Path parent = dataDir.toAbsolutePath().getParent();
     Files.createDirectories(parent);
@@ -125,6 +119,47 @@ public final class Restore {
     } catch (IOException | RuntimeException e) {
       deleteTree(staging);
       throw e;
+    }
+  }
+
+  /**
+   * Checks {@code backup} as a restore would take it, without writing anything: reads it whole and
+   * checks it to its SHA-256, then replays its snapshot and entries into {@code machine}, which
+   * must be empty and of the kind the backed-up cluster ran, and checks that the file did not
+   * change meanwhile. Afterwards {@code machine} holds the state a restore would write, so its size
+   * is the number of keys the restored cluster serves.
+   *
+   * @throws CodecException if the backup is cut short, damaged or inconsistent
+   * @throws StorageException if the backup holds no committed entry, so a restore refuses it
+   * @throws IOException if the file cannot be read
+   */
+  public static Backup.Verified check(Path backup, StateMachine machine) throws IOException {
+    Objects.requireNonNull(machine, "machine");
+    Backup.Verified checked;
+    try (InputStream in = Files.newInputStream(backup)) {
+      checked = Backup.verify(in);
+    }
+    requireEntries(checked.manifest());
+    replayChecked(backup, machine, checked);
+    return checked;
+  }
+
+  /**
+   * Replays {@code backup}, already found whole as {@code checked}, into {@code machine}, and
+   * refuses it if it is no longer the file that was checked.
+   */
+  private static void replayChecked(Path backup, StateMachine machine, Backup.Verified checked)
+      throws IOException {
+    Backup.Verified replayed = replay(backup, machine);
+    if (!replayed.sha256().equals(checked.sha256())) {
+      throw new StorageException(backup + " changed while it was being read");
+    }
+  }
+
+  private static void requireEntries(Backup.Manifest manifest) throws StorageException {
+    if (manifest.index() == 0) {
+      throw new StorageException(
+          "the backup holds no committed entry, so there is nothing to restore");
     }
   }
 

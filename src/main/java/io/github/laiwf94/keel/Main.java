@@ -79,6 +79,10 @@ public final class Main {
         transfer                   hand leadership to --to ID, or to the most caught-up voter
         backup <file>              stream a backup of the live cluster from any node into a new
                                    file, written only once it is whole and its SHA-256 checks
+        check-backup <file>        check a backup as restore would take it, writing nothing:
+                                   its SHA-256, manifest and the keys it holds (--sha256 HEX
+                                   to match a recorded checksum, --max-age D to refuse an old
+                                   one, --session-timeout, --max-sessions)
         restore <backup-file>      write a data directory for a new single-node cluster from a
                                    backup (--id, --members with this one node, --data, optional
                                    --cluster-id, --session-timeout, --max-sessions)
@@ -193,6 +197,7 @@ public final class Main {
             client(argv[0], a, out, err);
         case "backup" -> backup(a, out);
         case "restore" -> restore(a, out);
+        case "check-backup" -> checkBackup(a, out);
         case "load" -> Workloads.load(a, out);
         case "verify" -> Workloads.verify(a, out);
         case "bench" -> Workloads.bench(a, out);
@@ -531,13 +536,8 @@ public final class Main {
         throw new UsageException("--cluster-id: " + e.getMessage());
       }
     }
-    long sessionTimeoutMs = a.duration("session-timeout", "10m").toMillis();
-    int maxSessions = a.integer("max-sessions", 100_000);
-    if (sessionTimeoutMs < 1 || maxSessions < 1) {
-      throw new UsageException("--session-timeout and --max-sessions must be positive");
-    }
+    KvMachine machine = restoreMachine(a);
     Path data = Path.of(a.get("data", "data/" + id));
-    KvMachine machine = new KvMachine(sessionTimeoutMs, maxSessions);
     Restore.Result r;
     try {
       r = Restore.restore(backup, data, members.members().get(0), clusterId, machine);
@@ -576,6 +576,116 @@ public final class Main {
             + r.clusterId()
             + " and the new cluster's --secret");
     return 0;
+  }
+
+  /**
+   * An empty state machine for replaying a backup, with the session limits the backed-up cluster
+   * ran with ({@code --session-timeout}, {@code --max-sessions}).
+   */
+  private static KvMachine restoreMachine(Args a) throws UsageException {
+    long sessionTimeoutMs = a.duration("session-timeout", "10m").toMillis();
+    int maxSessions = a.integer("max-sessions", 100_000);
+    if (sessionTimeoutMs < 1 || maxSessions < 1) {
+      throw new UsageException("--session-timeout and --max-sessions must be positive");
+    }
+    return new KvMachine(sessionTimeoutMs, maxSessions);
+  }
+
+  /**
+   * {@code keel check-backup <file>}: reads a backup whole and replays it in memory as {@code keel
+   * restore} would, writing nothing, and prints what it holds. Exits 1 if the file is cut short,
+   * damaged or empty, if {@code --sha256} names another checksum, or if it was taken longer than
+   * {@code --max-age} ago.
+   */
+  private static int checkBackup(Args a, PrintStream out) throws UsageException, IOException {
+    if (a.positional.size() != 1) {
+      throw new UsageException("usage: keel check-backup <file> [--sha256 HEX] [--max-age D]");
+    }
+    Path backup = Path.of(a.positional.get(0));
+    if (!Files.isRegularFile(backup)) {
+      throw new IOException("no backup file " + backup);
+    }
+    Optional<String> expected = a.get("sha256").map(h -> h.toLowerCase(Locale.ROOT));
+    if (expected.isPresent() && !expected.get().matches("[0-9a-f]{64}")) {
+      throw new UsageException("--sha256 must be 64 hex digits");
+    }
+    Optional<Duration> maxAge =
+        a.get("max-age").isPresent() ? Optional.of(a.duration("max-age", "0s")) : Optional.empty();
+    if (maxAge.isPresent() && !maxAge.get().isPositive()) {
+      throw new UsageException("--max-age must be positive");
+    }
+    KvMachine machine = restoreMachine(a);
+    Backup.Verified v;
+    try {
+      v = Restore.check(backup, machine);
+    } catch (CodecException e) {
+      throw new IOException("refusing " + backup + ": " + e.getMessage(), e);
+    }
+    Backup.Manifest m = v.manifest();
+    long ageMs = Math.max(0, System.currentTimeMillis() - m.createdAtMs());
+    out.println(
+        "backup of cluster "
+            + (m.clusterId().isEmpty() ? "(unknown)" : m.clusterId())
+            + " from "
+            + m.node()
+            + " at index "
+            + m.index()
+            + " term "
+            + m.term()
+            + ", sha256 "
+            + v.sha256());
+    out.println(
+        "taken "
+            + java.time.Instant.ofEpochMilli(m.createdAtMs())
+            + ", "
+            + age(Duration.ofMillis(ageMs))
+            + " ago; snapshot at index "
+            + m.snapshotIndex()
+            + " ("
+            + m.snapshotBytes()
+            + " bytes) and "
+            + m.entries()
+            + " log entries after it");
+    List<String> members = new ArrayList<>();
+    for (Member member : m.config().members()) {
+      members.add(member.id() + (member.voter() ? "" : " (learner)"));
+    }
+    out.println("members " + String.join(", ", members));
+    if (expected.isPresent() && !expected.get().equals(v.sha256())) {
+      throw new IOException(
+          "refusing "
+              + backup
+              + ": its SHA-256 is "
+              + v.sha256()
+              + ", not the expected "
+              + expected.get());
+    }
+    if (maxAge.isPresent() && ageMs > maxAge.get().toMillis()) {
+      throw new IOException(
+          "refusing "
+              + backup
+              + ": it was taken "
+              + age(Duration.ofMillis(ageMs))
+              + " ago, more than --max-age "
+              + a.get("max-age").orElseThrow());
+    }
+    out.println("holds " + machine.size() + " keys; keel restore will take it");
+    return 0;
+  }
+
+  /** A rough age for people: 42s, 17m, 5h or 3d. */
+  static String age(Duration d) {
+    long s = d.toSeconds();
+    if (s < 120) {
+      return s + "s";
+    }
+    if (s < 120 * 60) {
+      return d.toMinutes() + "m";
+    }
+    if (s < 48 * 3600) {
+      return d.toHours() + "h";
+    }
+    return d.toDays() + "d";
   }
 
   static KeelClient client(Args a, Optional<String> token) throws UsageException, IOException {

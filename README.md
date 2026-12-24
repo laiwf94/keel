@@ -246,6 +246,8 @@ $ keel backup backups/keel.backup
 keel: backups/keel.backup already exists; a backup never replaces a file
 ```
 
+`keel check-backup <file>` reads a backup as `keel restore` would, checking it to its SHA-256 and replaying it in memory, and prints what it holds without writing anything or talking to the cluster. `--sha256` refuses a copy that is not the backup whose checksum you recorded, and `--max-age` refuses a backup older than your schedule allows. [docs/OPERATIONS.md](docs/OPERATIONS.md) is the runbook for taking, checking and restoring backups; `scripts/runbook-test.sh` runs every command in it against a three-node cluster in CI.
+
 ## What happens when things break
 
 A write is acknowledged only after a majority of nodes has it on disk, so losing any minority of nodes loses no acknowledged write. When the leader dies, the others elect a new one within one election timeout (250 to 500 ms by default) and the client retries there. A leader cut off from the majority stops accepting writes within an election timeout and never serves a linearizable read; its uncommitted writes are discarded when the partition heals. A write whose fate is unknown, because the leader changed or the request timed out, is reported as such (503 or 504), never as a success or a failure, and retrying it under the same session is safe. A torn final write to the log is cut off on restart; corruption anywhere else stops the node rather than silently dropping data.
@@ -373,6 +375,7 @@ sudo NODE_CPU_QUOTA=0.3 CLIENT_CPUS=2 WARMUP=20s TARGET=all bench/linux/run.sh 5
 ./gradlew logBenchmark                              # compaction pause and catch-up, 1 to 16 GiB
 ./gradlew largeTest                                 # a wiped follower's replacement catches up from 4 GiB
 scripts/verify-commits.sh                           # run the gate on every commit
+scripts/runbook-test.sh                             # run docs/OPERATIONS.md against a local cluster
 ```
 
 The source is organised by layer: `raft` is the algorithm as a deterministic state machine, `replica` drives it, `kv` is the key-value state machine with sessions, `storage` is the disk format, `net` the peer transport, `server` the event loop and HTTP API, and `client` the Java client. `src/examples` holds examples built only on the public client, which the tests run on live clusters. The simulator and the linearizability checker are under `src/test/java/.../sim`.

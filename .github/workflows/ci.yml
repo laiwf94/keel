@@ -204,6 +204,22 @@ jobs:
       - name: Runs as non-root
         run: test "$(docker image inspect keel:ci --format '{{.Config.User}}')" = nonroot
 
+  runbook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      # Every sh block of docs/OPERATIONS.md, in order, against a three-node cluster: back up,
+      # check the backup and a copy, lose the cluster, restore, grow back to three nodes, and read
+      # back every acknowledged write. Then each failure the runbook lists, with its message.
+      - name: Backup, verify and restore runbook
+        run: scripts/runbook-test.sh
+
   demo:
     runs-on: ubuntu-latest
     timeout-minutes: 20

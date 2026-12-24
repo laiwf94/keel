@@ -59,7 +59,7 @@ public class RestoreTest {
     return new KvMachine(60_000, 1_000);
   }
 
-  static Entry put(long index, long term, String key, String value) {
+  public static Entry put(long index, long term, String key, String value) {
     return new Entry(
         index,
         term,
@@ -74,6 +74,11 @@ public class RestoreTest {
    * no-op, a configuration change to n1 and n2, and puts of k21 to k40 with k5 overwritten.
    */
   public static byte[] backupBytes() throws IOException {
+    return backupBytes(1_700_000_000_000L);
+  }
+
+  /** {@link #backupBytes()}, taken at {@code createdAtMs}. */
+  public static byte[] backupBytes(long createdAtMs) throws IOException {
     KvMachine state = machine();
     for (int i = 1; i < 20; i++) {
       state.apply(i, put(i, 2, "k" + i, "v" + i).data());
@@ -93,7 +98,7 @@ public class RestoreTest {
             Optional.of(SnapshotData.of(snap.toByteArray())),
             entries);
     ByteArrayOutputStream out = new ByteArrayOutputStream();
-    Backup.write(out, p, p.manifest("old", "n2", 1_700_000_000_000L));
+    Backup.write(out, p, p.manifest("old", "n2", createdAtMs));
     return out.toByteArray();
   }
 
@@ -233,6 +238,45 @@ public class RestoreTest {
       assertEquals(0, m.size(), "nothing is applied before the whole file is checked");
       assertEquals(List.of(), leftovers(parent), "case " + i);
     }
+  }
+
+  @Test
+  void checkReplaysWhatARestoreWouldWriteAndRefusesWhatItWouldRefuse() throws Exception {
+    Path backup = file("old.backup", backupBytes());
+    KvMachine checked = machine();
+    Backup.Verified v = Restore.check(backup, checked);
+    assertEquals(40, v.manifest().index());
+    assertEquals("old", v.manifest().clusterId());
+    assertEquals(36, checked.size());
+
+    KvMachine restored = machine();
+    Path data = tmp.resolve("r1");
+    Restore.Result r = Restore.restore(backup, data, NEW, Optional.empty(), restored);
+    assertEquals(r.sha256(), v.sha256());
+    assertArrayEquals(serialized(restored), serialized(checked));
+    assertArrayEquals(stored(data).state, serialized(checked));
+
+    byte[] cut = java.util.Arrays.copyOf(backupBytes(), 500);
+    Path partial = file("partial.backup", cut);
+    assertThrows(CodecException.class, () -> Restore.check(partial, machine()));
+    byte[] good = backupBytes();
+    for (int at : new int[] {10, good.length / 3, good.length / 2, good.length - 40}) {
+      byte[] flipped = good.clone();
+      flipped[at] ^= 0x10;
+      Path damaged = file("flipped-" + at, flipped);
+      KvMachine m = machine();
+      assertThrows(CodecException.class, () -> Restore.check(damaged, m), "at " + at);
+      assertEquals(0, m.size(), "nothing is applied before the whole file is checked");
+    }
+
+    Backup.Point empty =
+        new Backup.Point(new SnapshotMeta(0, 0, Configuration.EMPTY), Optional.empty(), List.of());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    Backup.write(out, empty, empty.manifest("old", "n1", 1L));
+    Path nothing = file("empty.backup", out.toByteArray());
+    StorageException e =
+        assertThrows(StorageException.class, () -> Restore.check(nothing, machine()));
+    assertTrue(e.getMessage().contains("no committed entry"), e.getMessage());
   }
 
   @Test

@@ -11,11 +11,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.net.TestPki;
 import io.github.laiwf94.keel.net.Tls;
+import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Entry;
+import io.github.laiwf94.keel.raft.EntryType;
+import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
+import io.github.laiwf94.keel.raft.SnapshotMeta;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
 import io.github.laiwf94.keel.server.NodeLoop;
 import io.github.laiwf94.keel.server.RestoreTest;
+import io.github.laiwf94.keel.storage.Backup;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -26,6 +32,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -922,6 +929,156 @@ class MainTest {
             "--data",
             data.toString()));
     assertTrue(err().contains("is not empty"), err());
+  }
+
+  @Test
+  void checkBackupReportsWhatARestoreWouldTakeAndWritesNothing() throws Exception {
+    Path dir = tmp.resolve("backups");
+    Files.createDirectories(dir);
+    Path backup = dir.resolve("fresh.backup");
+    Files.write(backup, RestoreTest.backupBytes(System.currentTimeMillis()));
+    Map<String, String> env = Map.of();
+
+    assertEquals(0, run(env, "check-backup", backup.toString()));
+    List<String> lines = out().lines().toList();
+    assertEquals(4, lines.size(), out());
+    assertTrue(
+        lines.get(0).startsWith("backup of cluster old from n2 at index 40 term 3, sha256 "),
+        out());
+    String sha = lines.get(0).substring(lines.get(0).lastIndexOf(' ') + 1);
+    assertEquals(64, sha.length(), sha);
+    assertTrue(
+        lines
+            .get(1)
+            .matches(
+                "taken \\S+Z, \\d+s ago; snapshot at index 20 \\(\\d+ bytes\\) and 20"
+                    + " log entries after it"),
+        lines.get(1));
+    assertEquals("members n1, n2", lines.get(2), "the configuration at the backup's index");
+    assertEquals("holds 36 keys; keel restore will take it", lines.get(3));
+    assertEquals(List.of(backup), listDir(dir), "a check writes nothing");
+
+    // The checksum restore prints is the one check-backup prints and matches, in either case.
+    Path data = tmp.resolve("restored");
+    assertEquals(
+        0,
+        run(
+            env,
+            "restore",
+            backup.toString(),
+            "--id",
+            "r1",
+            "--members",
+            "r1@127.0.0.1:1@127.0.0.1:2",
+            "--data",
+            data.toString()));
+    assertTrue(out().startsWith("backup of cluster old from n2 at index 40 term 3, sha256 " + sha));
+    assertEquals(
+        0,
+        run(
+            env,
+            "check-backup",
+            backup.toString(),
+            "--sha256",
+            sha.toUpperCase(Locale.ROOT),
+            "--max-age",
+            "1h",
+            "--session-timeout",
+            "1m",
+            "--max-sessions",
+            "1000"));
+    assertTrue(out().endsWith("holds 36 keys; keel restore will take it\n"), out());
+
+    // Another checksum, or a backup older than --max-age, is refused after the facts are printed.
+    String other = (sha.charAt(0) == '0' ? "1" : "0") + sha.substring(1);
+    assertEquals(1, run(env, "check-backup", backup.toString(), "--sha256", other));
+    assertTrue(out().startsWith("backup of cluster old"), out());
+    assertFalse(out().contains("will take it"), out());
+    assertTrue(err().contains("its SHA-256 is " + sha + ", not the expected " + other), err());
+    Path old = tmp.resolve("old.backup");
+    Files.write(old, RestoreTest.backupBytes());
+    assertEquals(1, run(env, "check-backup", old.toString(), "--max-age", "26h"));
+    assertTrue(out().contains("d ago; snapshot at index 20"), out());
+    assertTrue(err().contains("more than --max-age 26h"), err());
+    assertEquals(0, run(env, "check-backup", old.toString()));
+
+    // A cut, a flipped bit, an empty backup or no file at all exits 1 without a verdict.
+    byte[] good = Files.readAllBytes(backup);
+    Path cut = tmp.resolve("cut.backup");
+    Files.write(cut, java.util.Arrays.copyOf(good, good.length - 10));
+    assertEquals(1, run(env, "check-backup", cut.toString()));
+    assertTrue(err().startsWith("keel: refusing " + cut + ": "), err());
+    assertEquals("", out());
+    byte[] flipped = good.clone();
+    flipped[good.length / 2] ^= 1;
+    Path bad = tmp.resolve("flipped.backup");
+    Files.write(bad, flipped);
+    assertEquals(1, run(env, "check-backup", bad.toString()));
+    assertTrue(err().startsWith("keel: refusing " + bad + ": "), err());
+    Backup.Point empty =
+        new Backup.Point(new SnapshotMeta(0, 0, Configuration.EMPTY), Optional.empty(), List.of());
+    ByteArrayOutputStream e = new ByteArrayOutputStream();
+    Backup.write(e, empty, empty.manifest("old", "n1", 1L));
+    Path nothing = tmp.resolve("empty.backup");
+    Files.write(nothing, e.toByteArray());
+    assertEquals(1, run(env, "check-backup", nothing.toString()));
+    assertTrue(err().contains("no committed entry"), err());
+    assertEquals(1, run(env, "check-backup", tmp.resolve("missing").toString()));
+    assertTrue(err().contains("no backup file"), err());
+
+    // Learners are marked, and a backup with no snapshot counts its keys from the log alone.
+    Configuration withLearner =
+        new Configuration(
+            List.of(
+                new Member("n1", "127.0.0.1:7001", "127.0.0.1:8081", true),
+                new Member("n4", "127.0.0.1:7004", "127.0.0.1:8084", false)));
+    Backup.Point logOnly =
+        new Backup.Point(
+            new SnapshotMeta(0, 0, Configuration.EMPTY),
+            Optional.empty(),
+            List.of(
+                new Entry(1, 1, EntryType.CONFIG, withLearner.encode()),
+                RestoreTest.put(2, 1, "only", "one")));
+    ByteArrayOutputStream l = new ByteArrayOutputStream();
+    Backup.write(l, logOnly, logOnly.manifest("", "n1", System.currentTimeMillis()));
+    Path learner = tmp.resolve("learner.backup");
+    Files.write(learner, l.toByteArray());
+    assertEquals(0, run(env, "check-backup", learner.toString()));
+    lines = out().lines().toList();
+    assertTrue(lines.get(0).startsWith("backup of cluster (unknown) from n1 at index 2 term 1"));
+    assertTrue(lines.get(1).endsWith("; snapshot at index 0 (0 bytes) and 2 log entries after it"));
+    assertEquals("members n1, n4 (learner)", lines.get(2));
+    assertEquals("holds 1 keys; keel restore will take it", lines.get(3));
+    assertEquals(1, run(env, "check-backup", tmp.resolve("missing").toString()));
+    assertTrue(err().contains("no backup file"), err());
+
+    for (String[] usage :
+        new String[][] {
+          {},
+          {backup.toString(), backup.toString()},
+          {backup.toString(), "--sha256", "abc"},
+          {backup.toString(), "--sha256", sha.substring(1) + "g"},
+          {backup.toString(), "--max-age", "0s"},
+          {backup.toString(), "--max-age", "soon"},
+          {backup.toString(), "--max-sessions", "0"},
+        }) {
+      String[] argv = new String[usage.length + 1];
+      argv[0] = "check-backup";
+      System.arraycopy(usage, 0, argv, 1, usage.length);
+      assertEquals(2, run(env, argv), String.join(" ", usage));
+      assertTrue(err().contains("usage: keel"), err());
+    }
+  }
+
+  @Test
+  void agesReadAsSecondsMinutesHoursOrDays() {
+    assertEquals("0s", Main.age(Duration.ZERO));
+    assertEquals("119s", Main.age(Duration.ofSeconds(119)));
+    assertEquals("2m", Main.age(Duration.ofMinutes(2)));
+    assertEquals("119m", Main.age(Duration.ofMinutes(119)));
+    assertEquals("2h", Main.age(Duration.ofHours(2)));
+    assertEquals("47h", Main.age(Duration.ofHours(47)));
+    assertEquals("2d", Main.age(Duration.ofDays(2)));
   }
 
   @Test
