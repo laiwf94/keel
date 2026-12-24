@@ -100,7 +100,8 @@ class TlsRotationTest {
         c.httpTls.put(id, f);
       }
       c.startAll();
-      try (StallSampler stalls = new StallSampler()) {
+      try (RoleHistory history = new RoleHistory(c.servers);
+          StallSampler stalls = new StallSampler()) {
         String leader = c.leaderId();
         long term = c.servers.get(leader).loop().status().term();
         Map<String, Long> rejectedBefore = new HashMap<>();
@@ -134,12 +135,14 @@ class TlsRotationTest {
                         }
                       }));
         }
+        history.phase("writes before rotating");
         await(() -> acknowledged.get() > 200, Duration.ofSeconds(30), "writes before rotating");
 
         for (String id : List.of("n1", "n2", "n3")) {
           Tls.Files next = ca.issue(id + "-next");
           TlsReloader r = c.servers.get(id).tlsReloader().orElseThrow();
           long before = acknowledged.get();
+          history.phase("rotating " + id);
           rotate(next, files.get(id));
           await(() -> r.reloads() == 1, Duration.ofSeconds(10), id + " reloading");
           assertEquals(
@@ -151,6 +154,7 @@ class TlsRotationTest {
               Duration.ofSeconds(30),
               "writes after " + id);
         }
+        history.phase("stopping the writers");
         stop.set(true);
         for (Thread t : writers) {
           t.join(30_000);
@@ -169,7 +173,8 @@ class TlsRotationTest {
                 + stalls.longestMillis()
                 + " ms, with "
                 + stalls.stallsOver100ms()
-                + " over 100 ms";
+                + " over 100 ms; every change of role or term since startup:\n"
+                + history.changes();
         assertEquals(leader, c.leaderId(), "no election: " + why);
         assertEquals(term, c.servers.get(leader).loop().status().term(), why);
         c.servers.forEach(
