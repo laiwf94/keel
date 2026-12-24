@@ -57,6 +57,8 @@ class FailureTest {
   /** Writers that record every acknowledged write, for checking durability afterwards. */
   static final class Writers {
     final Map<String, String> acked = new ConcurrentHashMap<>();
+    // The version, which is the log index, of every acknowledged write; set before acked.
+    final Map<String, Long> versions = new ConcurrentHashMap<>();
     // Writes that ended in an error or an unknown outcome, for tests that allow none.
     final List<String> failures = new java.util.concurrent.CopyOnWriteArrayList<>();
     final AtomicBoolean stop = new AtomicBoolean();
@@ -79,7 +81,7 @@ class FailureTest {
                           String key = prefix + j;
                           String value = "v" + j;
                           try {
-                            k.put(key, value.getBytes(StandardCharsets.UTF_8));
+                            versions.put(key, k.put(key, value.getBytes(StandardCharsets.UTF_8)));
                             acked.put(key, value);
                           } catch (KeelException e) {
                             // Unknown or refused: not acknowledged, so not promised.

@@ -50,38 +50,60 @@ final class ProcessCluster implements AutoCloseable {
     return this;
   }
 
-  Process launch(String id) throws IOException {
-    int[] p = ports.get(id);
+  /**
+   * Starts {@code keel <args>} in a JVM of its own on the test classpath, logging to {@code log}.
+   */
+  static Process main(Path log, List<String> args) throws IOException {
     String java = ProcessHandle.current().info().command().orElse("java");
     ProcessBuilder pb =
         new ProcessBuilder(
-            java,
-            "-cp",
-            System.getProperty("java.class.path"),
-            "io.github.laiwf94.keel.Main",
-            "server",
-            "--id",
-            id,
-            "--members",
-            members,
-            "--peer-bind",
-            "127.0.0.1:" + p[0],
-            "--http-bind",
-            "127.0.0.1:" + p[1],
-            "--data",
-            root.resolve(id).toString(),
-            "--secret",
-            "process crash test secret",
-            "--admin-token",
-            ADMIN_TOKEN,
-            "--tick-ms",
-            "10",
-            "--snapshot-every",
-            "200");
-    pb.command().addAll(extraArgs);
+            java, "-cp", System.getProperty("java.class.path"), "io.github.laiwf94.keel.Main");
+    pb.command().addAll(args);
     pb.redirectErrorStream(true);
-    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile(id).toFile()));
-    Process proc = pb.start();
+    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
+    return pb.start();
+  }
+
+  /** The exit code and output of a command run to the end with {@link #main}. */
+  record Run(int code, String output) {}
+
+  /** Runs {@code keel <args>} in a JVM of its own and waits up to two minutes for it to exit. */
+  static Run run(Path log, String... args) throws IOException, InterruptedException {
+    Files.deleteIfExists(log);
+    Process p = main(log, List.of(args));
+    if (!p.waitFor(2, java.util.concurrent.TimeUnit.MINUTES)) {
+      p.destroyForcibly().waitFor();
+      throw new AssertionError("keel " + String.join(" ", args) + " did not exit");
+    }
+    return new Run(p.exitValue(), Files.readString(log, StandardCharsets.UTF_8));
+  }
+
+  Process launch(String id) throws IOException {
+    int[] p = ports.get(id);
+    List<String> args =
+        new ArrayList<>(
+            List.of(
+                "server",
+                "--id",
+                id,
+                "--members",
+                members,
+                "--peer-bind",
+                "127.0.0.1:" + p[0],
+                "--http-bind",
+                "127.0.0.1:" + p[1],
+                "--data",
+                root.resolve(id).toString(),
+                "--secret",
+                "process crash test secret",
+                "--admin-token",
+                ADMIN_TOKEN,
+                "--tick-ms",
+                "10",
+                "--snapshot-every",
+                "200"));
+    args.addAll(extraArgs);
+    Process proc = main(logFile(id), args);
     procs.put(id, proc);
     return proc;
   }
