@@ -236,3 +236,8 @@ jobs:
       # and a node copied from another cluster is refused at the handshake and at startup.
       - name: TLS rotation and cluster identity on the compose cluster
         run: examples/tls-demo.sh
+      # Backup under load into a volume outside the cluster, destroy the cluster and its volumes,
+      # restore into a new cluster, join two nodes, and read back exactly the acknowledged writes up
+      # to the backup's index on every node.
+      - name: Backup, destroy, restore and join on the compose cluster
+        run: examples/backup-demo.sh

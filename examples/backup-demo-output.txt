@@ -1,0 +1,56 @@
+
+== building the client and starting three nodes
+node role      term  leader  applied  cluster
+n1   leader    1     n1      1        d4bf3ec1cdbb861d932c5722f43afe98
+n2   follower  1     n1      1        d4bf3ec1cdbb861d932c5722f43afe98
+n3   follower  1     n1      1        d4bf3ec1cdbb861d932c5722f43afe98
+
+== loading the cluster: 4 clients write unique keys, every acknowledged write recorded
+acknowledged before the backup started: demo-before-backup at version 13591
+
+== taking a backup with the admin container while the writes go on
+backup of cluster d4bf3ec1cdbb861d932c5722f43afe98 from n1 at index 16621 term 1, sha256 6db09008e7f1524e58ee5e9fb6f2d3292ebb9492aef9c03d87643982edfda573
+wrote 1307862 bytes to /backups/keel-20261225T030331Z.backup
+load done: acked=30408 unknown=0 errors=0
+of 30408 acknowledged writes, 16615 are at or below index 16621 and 13793 came after it
+
+== checking the backup and its checksum with the admin container
+backup of cluster d4bf3ec1cdbb861d932c5722f43afe98 from n1 at index 16621 term 1, sha256 6db09008e7f1524e58ee5e9fb6f2d3292ebb9492aef9c03d87643982edfda573
+taken 2026-12-25T03:03:32.315Z, 5s ago; snapshot at index 10000 (585505 bytes) and 6621 log entries after it
+members n1, n2, n3
+holds 16616 keys; keel restore will take it
+
+== destroying the cluster: docker compose down -v removes the nodes and their volumes
+no keel_keel1..3 volumes remain; the keel-backups volume holds 16616 keys
+
+== restoring the backup into r1 of a new cluster
+backup of cluster d4bf3ec1cdbb861d932c5722f43afe98 from n1 at index 16621 term 1, sha256 6db09008e7f1524e58ee5e9fb6f2d3292ebb9492aef9c03d87643982edfda573
+restored 16616 keys into /data/r1 for cluster keel-restored-1 with the single member r1
+start it with: keel server --id r1 --members r1@r1-peer:7000@localhost:8181 --data /data/r1 --cluster-id keel-restored-1 and the new cluster's --secret
+
+== starting r1, a cluster of one that carries on from index 16621
+node role      term  leader  applied  cluster
+r1   leader    2     r1      16622    keel-restored-1
+backup: 16616 keys, r1: 16616 keys
+
+== joining r2 and r3 through r1
+{"members":[{"id":"r1","peer":"r1-peer:7000","client":"localhost:8181","voter":true},{"id":"r2","peer":"r2-peer:7000","client":"localhost:8182","voter":true},{"id":"r3","peer":"r3-peer:7000","client":"localhost:8183","voter":true}]}
+node role      term  leader  applied  cluster
+r1   leader    2     r1      16626    keel-restored-1
+r2   follower  2     r1      16626    keel-restored-1
+r3   follower  2     r1      16626    keel-restored-1
+every node holds the backup's 16616 keys under cluster id keel-restored-1 (was d4bf3ec1cdbb861d932c5722f43afe98)
+
+== reading back the 16615 acknowledged writes at or below index 16621
+verify: checked=16615 present=16615 lost=0
+demo-before-backup, acknowledged before the backup started, is present
+of the 13793 writes acknowledged after index 16621, 0 are present
+
+== writing to the restored cluster
+version 16627
+node role      term  leader  applied  cluster
+r1   leader    2     r1      16627    keel-restored-1
+r2   follower  2     r1      16627    keel-restored-1
+r3   follower  2     r1      16627    keel-restored-1
+
+== PASS: a backup taken under load restored into a new three-node cluster with exactly the 16615 acknowledged writes at or below index 16621, on every node, and none after it

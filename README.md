@@ -21,6 +21,21 @@ To run the live failure demo, which kills the leader mid-load and then partition
 
 `examples/tls-demo.sh` runs the same cluster with TLS everywhere (`docker-compose.tls.yml`). Under load, it moves every node to a new CA and new certificates without a restart, then rotates the cluster secret with two rolling restarts, and fails unless every write succeeds and reads back. It then starts a node on a data directory copied from another cluster and shows the other nodes refuse it, and that with `--cluster-id` pinned it does not start at all. CI runs both on every push; examples/tls-demo-output.txt is a full run.
 
+`examples/backup-demo.sh` takes the cluster through losing everything. While four clients write, it takes a backup with `docker compose run --rm admin backup`, which lands in the `keel-backups` volume outside the cluster's project, and checks it with `check-backup`. Then `docker compose down -v` destroys the three nodes and their volumes. `docker-compose.restore.yml` restores the backup into r1 of a new cluster with its own id and secret, starts it, and joins r2 and r3 through it. The demo fails unless every node of the new cluster holds exactly the acknowledged writes at or below the backup's index, with their values, and none of the thousands acknowledged after it. CI runs it on every push; examples/backup-demo-output.txt is a full run:
+
+```text
+== taking a backup with the admin container while the writes go on
+backup of cluster d4bf3ec1cdbb861d932c5722f43afe98 from n1 at index 16621 term 1, sha256 6db09008e7f1524e58ee5e9fb6f2d3292ebb9492aef9c03d87643982edfda573
+wrote 1307862 bytes to /backups/keel-20261225T030331Z.backup
+load done: acked=30408 unknown=0 errors=0
+of 30408 acknowledged writes, 16615 are at or below index 16621 and 13793 came after it
+...
+== reading back the 16615 acknowledged writes at or below index 16621
+verify: checked=16615 present=16615 lost=0
+demo-before-backup, acknowledged before the backup started, is present
+of the 13793 writes acknowledged after index 16621, 0 are present
+```
+
 To run a node without Docker:
 
 ```sh
@@ -376,6 +391,7 @@ sudo NODE_CPU_QUOTA=0.3 CLIENT_CPUS=2 WARMUP=20s TARGET=all bench/linux/run.sh 5
 ./gradlew largeTest                                 # a wiped follower's replacement catches up from 4 GiB
 scripts/verify-commits.sh                           # run the gate on every commit
 scripts/runbook-test.sh                             # run docs/OPERATIONS.md against a local cluster
+examples/backup-demo.sh                             # back up, destroy, restore and join on compose
 ```
 
 The source is organised by layer: `raft` is the algorithm as a deterministic state machine, `replica` drives it, `kv` is the key-value state machine with sessions, `storage` is the disk format, `net` the peer transport, `server` the event loop and HTTP API, and `client` the Java client. `src/examples` holds examples built only on the public client, which the tests run on live clusters. The simulator and the linearizability checker are under `src/test/java/.../sim`.

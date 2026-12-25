@@ -4,6 +4,21 @@ All notable changes to keel. Dates are when the work landed on main.
 
 ## Unreleased
 
+### Week 6 (2026-12-07 to 2026-12-13, finished 2026-12-25): online backups, restore, bootstrap with join, and an admin command line
+
+Added
+- `GET /v1/backup` (admin token) streams a backup of the live cluster from any node: the latest snapshot plus the log up to an index confirmed with ReadIndex, so it holds every write acknowledged before the request. A JSON manifest leads the file and a SHA-256 trailer ends it. Writes carry on while it streams, and the node holds only a 64 KiB buffer for it.
+- `keel restore` writes the data directory of a new single-node cluster from a backup, with a new cluster id, after checking the whole file. It refuses a cut, padded or damaged file, a non-empty target and the old cluster's id, and leaves nothing behind when it does.
+- `--bootstrap` starts a cluster of one node, and `--join` with `POST /v1/join` adds a node as a learner and promotes it once it has caught up, so nodes no longer need an identical member list.
+- `keel members` (list, add, remove), `keel transfer` and `keel backup`, which writes a backup to a file that appears only once it checks and never replaces one. `keel check-backup` checks a backup as a restore would, writing nothing, with `--sha256` and `--max-age`.
+- docs/OPERATIONS.md, a backup, verify and restore runbook. `scripts/runbook-test.sh` runs every command in it against a three-node cluster in CI.
+- `ProcessBackupTest`: backups taken while leadership moves by transfer and SIGKILL on three JVMs each restore into a cluster that holds exactly the acknowledged writes up to the backup's index.
+- `examples/backup-demo.sh` on the compose cluster: a backup under load into a volume outside the cluster, `docker compose down -v`, a restore into a new cluster from `docker-compose.restore.yml`, two nodes joined, and every node holding exactly the acknowledged writes up to the backup's index. The `admin` service in docker-compose.yml runs one `keel` command with the backups volume mounted. CI runs the demo on every push.
+
+Fixed
+- `BackupApiTest` wrote outside the client, so an election during its writes failed it instead of costing a retry (#97).
+- `TlsRotationTest` records every change of role and term with the test's phase, to find the cause of its occasional election (#89, still open).
+
 ### Week 5 (2026-11-30 to 2026-12-06, finished 2026-12-21): pipelined sessions, back-pressure, follower reads and Linux benchmarks
 
 Added

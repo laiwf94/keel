@@ -14,11 +14,12 @@ RUN for attempt in 1 2 3 4; do \
 COPY src/main src/main
 RUN ./gradlew --no-daemon -q jar \
  && cp build/libs/keel-0.1.0.jar /keel.jar \
- && mkdir /data
+ && mkdir /data /backups
 
 FROM gcr.io/distroless/java21-debian12:nonroot@sha256:7e37784d94dccbf5ccb195c73b295f5ad00cd266512dfbac12eb9c3c28f8077d
 COPY --from=build /keel.jar /app/keel.jar
 COPY --from=build --chown=65532:65532 /data /data
+COPY --from=build --chown=65532:65532 /backups /backups
 USER nonroot
 EXPOSE 7000 8080
 VOLUME /data

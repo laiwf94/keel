@@ -8,6 +8,8 @@ Every command in a `sh` block below runs in CI. `scripts/runbook-test.sh` starts
 scripts/runbook-test.sh
 ```
 
+The same procedure on the docker compose cluster, from a backup in a volume outside the cluster to a new three-node cluster, is `docker-compose.restore.yml`; `examples/backup-demo.sh` runs it end to end under load.
+
 ## Conventions
 
 - `keel` stands for `java -jar keel-0.1.0.jar`, for example through `alias keel='java -jar /opt/keel/keel-0.1.0.jar'`.

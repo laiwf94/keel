@@ -1,6 +1,16 @@
 # Three keel nodes. Peers talk on the internal "peers" network through aliases that exist only
 # there, so disconnecting a container from "peers" partitions it while clients on the host can
 # still reach its HTTP port. Set KEEL_CLUSTER_SECRET (16+ characters) before starting.
+#
+# "admin" runs one keel command against the cluster and exits. It mounts the keel-backups volume,
+# which lives outside this project so "docker compose down -v" keeps it, at /backups:
+#
+#   docker volume create keel-backups
+#   docker compose run --rm admin backup /backups/keel.backup
+#   docker compose run --rm admin check-backup /backups/keel.backup
+#
+# docker-compose.restore.yml turns such a backup into a new cluster; examples/backup-demo.sh runs
+# the whole procedure.
 name: keel
 
 x-node: &node
@@ -57,6 +67,17 @@ services:
       peers: {aliases: [keel3-peer]}
       clients: {}
 
+  admin:
+    image: keel:local
+    profiles: [admin]
+    restart: "no"
+    environment:
+      KEEL_ENDPOINTS: http://keel1:8080,http://keel2:8080,http://keel3:8080
+      KEEL_TOKEN: ${KEEL_CLIENT_TOKEN:-}
+      KEEL_ADMIN_TOKEN: ${KEEL_ADMIN_TOKEN:-}
+    volumes: ["backups:/backups"]
+    networks: [clients]
+
 networks:
   peers:
     internal: true
@@ -66,3 +87,6 @@ volumes:
   keel1: {}
   keel2: {}
   keel3: {}
+  backups:
+    external: true
+    name: keel-backups

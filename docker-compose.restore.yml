@@ -1,0 +1,102 @@
+# A new three-node cluster, r1 to r3, made from a backup in the keel-backups volume (see "admin" in
+# docker-compose.yml). It is a project of its own, so it can run beside the cluster it came from:
+# it has its own cluster id, its own secret and its own networks, and the two refuse each other.
+#
+#   export KEEL_RESTORED_SECRET=$(openssl rand -hex 24) KEEL_BACKUP=keel.backup
+#   docker compose -f docker-compose.restore.yml run --rm restore    # backup -> r1's data
+#   docker compose -f docker-compose.restore.yml up -d --wait r1     # a cluster of one
+#   docker compose -f docker-compose.restore.yml up -d --wait r2 r3  # join, then vote
+#
+# "restore" checks the whole backup before it writes r1's data directory, and refuses a damaged
+# one. r1 starts on that directory and leads at once from the backup's index. r2 and r3 start empty
+# and join through r1 with the admin token, so set KEEL_ADMIN_TOKEN as for the old cluster. The
+# client ports are localhost:8181-8183, and KEEL_RESTORED_CLUSTER_ID (default keel-restored-1)
+# names the new cluster.
+name: keel-restored
+
+x-node: &node
+  image: keel:local
+  restart: "no"
+  healthcheck:
+    test: ["CMD", "java", "-XX:TieredStopAtLevel=1", "-jar", "/app/keel.jar", "status",
+           "--endpoints", "http://127.0.0.1:8080", "--timeout", "1s", "--retry-for", "1s"]
+    interval: 5s
+    timeout: 4s
+    retries: 6
+    start_period: 5s
+
+x-env: &env
+  KEEL_SECRET: ${KEEL_RESTORED_SECRET:?set KEEL_RESTORED_SECRET to 16 or more random characters, not the old cluster's}
+  KEEL_CLIENT_TOKEN: ${KEEL_CLIENT_TOKEN:-}
+  KEEL_TOKEN: ${KEEL_CLIENT_TOKEN:-}
+  KEEL_ADMIN_TOKEN: ${KEEL_ADMIN_TOKEN:-}
+  KEEL_PEER_BIND: 0.0.0.0:7000
+  KEEL_HTTP_BIND: 0.0.0.0:8080
+
+x-join: &join
+  <<: *env
+  KEEL_JOIN: http://r1:8080
+  KEEL_DATA: /data
+
+services:
+  restore:
+    image: keel:local
+    profiles: [restore]
+    restart: "no"
+    command: ["restore", "/backups/${KEEL_BACKUP:-keel.backup}", "--id", "r1",
+              "--members", "r1@r1-peer:7000@localhost:8181", "--data", "/data/r1",
+              "--cluster-id", "${KEEL_RESTORED_CLUSTER_ID:-keel-restored-1}"]
+    volumes: ["r1:/data", "backups:/backups:ro"]
+    network_mode: none
+  r1:
+    <<: *node
+    environment:
+      <<: *env
+      KEEL_ID: r1
+      KEEL_MEMBERS: r1@r1-peer:7000@localhost:8181
+      KEEL_CLUSTER_ID: ${KEEL_RESTORED_CLUSTER_ID:-keel-restored-1}
+      KEEL_DATA: /data/r1
+    ports: ["127.0.0.1:8181:8080"]
+    volumes: ["r1:/data"]
+    networks:
+      peers: {aliases: [r1-peer]}
+      clients: {}
+  r2:
+    <<: *node
+    environment:
+      <<: *join
+      KEEL_ID: r2
+      KEEL_ADVERTISE_PEER: r2-peer:7000
+      KEEL_ADVERTISE_CLIENT: localhost:8182
+    ports: ["127.0.0.1:8182:8080"]
+    volumes: ["r2:/data"]
+    depends_on: {r1: {condition: service_healthy}}
+    networks:
+      peers: {aliases: [r2-peer]}
+      clients: {}
+  r3:
+    <<: *node
+    environment:
+      <<: *join
+      KEEL_ID: r3
+      KEEL_ADVERTISE_PEER: r3-peer:7000
+      KEEL_ADVERTISE_CLIENT: localhost:8183
+    ports: ["127.0.0.1:8183:8080"]
+    volumes: ["r3:/data"]
+    depends_on: {r1: {condition: service_healthy}}
+    networks:
+      peers: {aliases: [r3-peer]}
+      clients: {}
+
+networks:
+  peers:
+    internal: true
+  clients: {}
+
+volumes:
+  r1: {}
+  r2: {}
+  r3: {}
+  backups:
+    external: true
+    name: keel-backups
