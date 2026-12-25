@@ -91,6 +91,7 @@ public final class FileStorage implements Storage, AutoCloseable {
   private final Set<SnapshotFile.Data> staged = Collections.newSetFromMap(new IdentityHashMap<>());
   private long tempSnapshots;
   private State loaded;
+  private volatile Stats stats;
 
   /** Opens (creating if needed) the storage directory and recovers its contents. */
   public FileStorage(Path dir) {
@@ -131,6 +132,7 @@ public final class FileStorage implements Storage, AutoCloseable {
       this.lockChannel = lc;
       this.lock = fl;
       recover();
+      publishStats();
     } catch (IOException | RuntimeException e) {
       closeQuietly(fl, lc);
       if (e instanceof StorageException se) {
@@ -513,6 +515,7 @@ public final class FileStorage implements Storage, AutoCloseable {
       }
       snapIndex = meta.index();
       snapTerm = meta.term();
+      publishStats();
     } catch (IOException e) {
       throw new StorageException("snapshot failed: " + e.getMessage(), e);
     }
@@ -526,9 +529,45 @@ public final class FileStorage implements Storage, AutoCloseable {
         pendingState = null;
       }
       log.sync();
+      publishStats();
     } catch (IOException e) {
       throw new StorageException("sync failed: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * What the directory holds and what storage has done since opening, as of the last sync or
+   * snapshot, for metrics.
+   *
+   * @param segments log segment files in use
+   * @param logBytes bytes those segments take
+   * @param snapshotBytes bytes of the stored snapshot's state machine data, 0 if there is none
+   * @param segmentsCompacted segment files compaction has dropped
+   * @param logRewrites times the log was replaced wholesale
+   * @param fsyncs fsync calls made, on files and on directories
+   */
+  public record Stats(
+      int segments,
+      long logBytes,
+      long snapshotBytes,
+      long segmentsCompacted,
+      long logRewrites,
+      long fsyncs) {}
+
+  /** The figures as of the last sync or snapshot. Safe to call from any thread. */
+  public Stats stats() {
+    return stats;
+  }
+
+  private void publishStats() {
+    stats =
+        new Stats(
+            log.segmentCount(),
+            log.bytes(),
+            current == null ? 0 : current.size(),
+            segmentsCompacted,
+            logRewrites,
+            fsyncs());
   }
 
   /** Writes the state file with {@code hs} and {@code cluster}, or the stored id if it is null. */

@@ -37,6 +37,29 @@ import java.util.function.LongSupplier;
  * message leaves, and a client hears about a write only after it is committed and applied.
  */
 public final class Replica {
+  /**
+   * Told about the snapshots a replica takes and restores, on the replica's thread, so a driver
+   * with a clock can time them. Every method does nothing unless overridden.
+   */
+  public interface Listener {
+    Listener NONE = new Listener() {};
+
+    /** The state machine is about to be written out to a new snapshot. */
+    default void snapshotStarting() {}
+
+    /**
+     * The snapshot begun by the last {@link #snapshotStarting()} is stored at {@code index}, with
+     * {@code bytes} of state machine data, and the log up to {@code index} is compacted away.
+     */
+    default void snapshotTaken(long index, long bytes) {}
+
+    /** The state machine is about to be replaced from a snapshot the leader sent. */
+    default void restoreStarting() {}
+
+    /** The state machine now holds the snapshot at {@code index}, of {@code bytes} of data. */
+    default void restored(long index, long bytes) {}
+  }
+
   private record Pending(long term, Consumer<Outcome> callback) {}
 
   private final RaftNode node;
@@ -44,6 +67,7 @@ public final class Replica {
   private final StateMachine machine;
   private final Consumer<Message> transport;
   private final long snapshotEvery;
+  private final Listener listener;
   private final TreeMap<Long, Pending> pending = new TreeMap<>();
   private final Map<Long, Consumer<ReadOutcome>> reads = new HashMap<>();
   private final TreeMap<Long, List<Consumer<ReadOutcome>>> readsAwaitingApply = new TreeMap<>();
@@ -60,6 +84,19 @@ public final class Replica {
       Random random,
       Consumer<Message> transport,
       long snapshotEvery) {
+    this(id, initial, opts, storage, machine, random, transport, snapshotEvery, Listener.NONE);
+  }
+
+  public Replica(
+      String id,
+      Configuration initial,
+      RaftOptions opts,
+      Storage storage,
+      StateMachine machine,
+      Random random,
+      Consumer<Message> transport,
+      long snapshotEvery,
+      Listener listener) {
     if (snapshotEvery < 1) {
       throw new IllegalArgumentException("snapshotEvery must be positive");
     }
@@ -67,6 +104,7 @@ public final class Replica {
     this.storage = storage;
     this.machine = machine;
     this.transport = transport;
+    this.listener = listener;
     this.node = new RaftNode(id, initial, opts, storage, random);
     this.status = node.status();
     this.appliedIndex = node.log().snapshot().index();
@@ -217,6 +255,7 @@ public final class Replica {
    * held in memory.
    */
   private void compact() {
+    listener.snapshotStarting();
     SnapshotSink sink = storage.beginSnapshot();
     try (OutputStream out = new BufferedOutputStream(sink.stream(), 64 << 10)) {
       machine.snapshot(out);
@@ -228,10 +267,13 @@ public final class Replica {
       throw (RuntimeException) e;
     }
     node.compact(appliedIndex, sink);
+    Snapshot taken = node.latestSnapshot().orElseThrow();
+    listener.snapshotTaken(taken.meta().index(), taken.data().size());
   }
 
   /** Restores the state machine from a snapshot, streamed from storage. */
   private void restore(Snapshot s) {
+    listener.restoreStarting();
     try (InputStream in = s.data().open()) {
       machine.restore(in);
     } catch (IOException e) {
@@ -239,6 +281,7 @@ public final class Replica {
     }
     appliedIndex = s.meta().index();
     machine.restored(appliedIndex);
+    listener.restored(appliedIndex, s.data().size());
     // Proposals the snapshot covers were either applied by others or overwritten; we cannot
     // tell which from here.
     while (!pending.isEmpty() && pending.firstKey() <= appliedIndex) {

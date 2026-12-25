@@ -8,16 +8,31 @@ import io.github.laiwf94.keel.raft.SnapshotSink;
 import io.github.laiwf94.keel.raft.Storage;
 import java.util.List;
 
-/** Wraps a {@link Storage} and records how long each sync takes. */
+/**
+ * Wraps a {@link Storage} and records how much it appends, how long each sync takes and how long
+ * storing a snapshot and compacting the log behind it takes.
+ */
 final class ObservedStorage implements Storage {
   private final Storage inner;
   private final Metrics.Histogram syncSeconds;
+  private final Metrics.Histogram snapshotSaveSeconds;
+  private final Metrics.Counter appendedEntries;
+  private final Metrics.Counter appendedBytes;
   private boolean dirty;
 
   ObservedStorage(Storage inner, Metrics metrics) {
     this.inner = inner;
     this.syncSeconds =
         metrics.histogram("keel_storage_sync_seconds", "Time to make a batch of writes durable.");
+    this.snapshotSaveSeconds =
+        metrics.histogram(
+            "keel_storage_snapshot_save_seconds",
+            "Time to store a finished snapshot and drop the log it covers.");
+    this.appendedEntries =
+        metrics.counter("keel_storage_appended_entries_total", "Log entries written to storage.");
+    this.appendedBytes =
+        metrics.counter(
+            "keel_storage_appended_bytes_total", "Bytes of entry data written to the log.");
   }
 
   @Override
@@ -35,6 +50,12 @@ final class ObservedStorage implements Storage {
   public void append(List<Entry> entries) {
     dirty |= !entries.isEmpty();
     inner.append(entries);
+    long bytes = 0;
+    for (Entry e : entries) {
+      bytes += e.data().length;
+    }
+    appendedEntries.add(entries.size());
+    appendedBytes.add(bytes);
   }
 
   @Override
@@ -44,7 +65,9 @@ final class ObservedStorage implements Storage {
 
   @Override
   public void saveSnapshot(Snapshot snapshot, List<Entry> remaining) {
+    long start = System.nanoTime();
     inner.saveSnapshot(snapshot, remaining);
+    snapshotSaveSeconds.observeNanos(System.nanoTime() - start);
   }
 
   @Override

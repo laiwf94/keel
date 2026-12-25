@@ -18,6 +18,8 @@ import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileStore;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -208,6 +210,54 @@ public final class KeelServer implements AutoCloseable {
     }
   }
 
+  /** What the data directory holds and the space left on its volume, on {@code /metrics}. */
+  static void storageMetrics(Metrics metrics, FileStorage storage, Path dir, Log log) {
+    metrics.gauge(
+        "keel_storage_log_segments", "Log segment files in use.", () -> storage.stats().segments());
+    metrics.gauge(
+        "keel_storage_log_bytes", "Bytes the log segments take.", () -> storage.stats().logBytes());
+    metrics.counter(
+        "keel_storage_segments_compacted_total",
+        "Log segment files dropped by compaction since start.",
+        () -> storage.stats().segmentsCompacted());
+    metrics.gauge(
+        "keel_storage_segments_pending_deletion",
+        "Dropped segment files not yet deleted from disk.",
+        storage::pendingDeletions);
+    metrics.counter(
+        "keel_storage_log_rewrites_total",
+        "Times the log was replaced wholesale since start, after a snapshot it did not reach.",
+        () -> storage.stats().logRewrites());
+    metrics.counter(
+        "keel_storage_fsyncs_total",
+        "fsync calls on files and directories since start.",
+        () -> storage.stats().fsyncs());
+    FileStore volume;
+    try {
+      volume = Files.getFileStore(dir);
+    } catch (IOException e) {
+      log.warn("disk_metrics_unavailable", "dir", dir, "error", e.toString());
+      return;
+    }
+    metrics.gauge(
+        "keel_storage_disk_free_bytes",
+        "Bytes this process may still write on the data directory's volume.",
+        () -> diskSpace(volume, true, log));
+    metrics.gauge(
+        "keel_storage_disk_total_bytes",
+        "Size of the data directory's volume.",
+        () -> diskSpace(volume, false, log));
+  }
+
+  private static double diskSpace(FileStore volume, boolean usable, Log log) {
+    try {
+      return usable ? volume.getUsableSpace() : volume.getTotalSpace();
+    } catch (IOException e) {
+      log.warnLimited("disk_space", 60_000, "disk_space_unavailable", "error", e.toString());
+      return Double.NaN;
+    }
+  }
+
   /** Opens storage, binds both ports and starts serving. */
   public static KeelServer start(Config c, PrintStream logOut, Runnable onFatal)
       throws IOException {
@@ -255,6 +305,7 @@ public final class KeelServer implements AutoCloseable {
       storage.close();
       throw e;
     }
+    storageMetrics(metrics, storage, c.dataDir(), log);
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
     // Peer addresses a joining node learns from the cluster before its log holds a configuration.
     Map<String, String> peerHints = new ConcurrentHashMap<>();

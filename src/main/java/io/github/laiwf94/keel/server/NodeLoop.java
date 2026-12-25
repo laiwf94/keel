@@ -22,8 +22,12 @@ import io.github.laiwf94.keel.storage.Backup;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -68,6 +72,10 @@ public final class NodeLoop implements AutoCloseable {
     }
   }
 
+  // Rounds whose appends a leader can wait on for commit at once; beyond that the newest sample
+  // absorbs later appends, so latency is overstated rather than lost.
+  private static final int COMMIT_SAMPLES = 1024;
+
   /** The start of the reason given for a write refused because too many are waiting. */
   public static final String OVERLOADED = "node is overloaded";
 
@@ -86,6 +94,25 @@ public final class NodeLoop implements AutoCloseable {
   private final AtomicInteger pendingWrites = new AtomicInteger();
   private final Metrics.Histogram proposalSeconds;
   private final Metrics.Histogram readSeconds;
+  private final Metrics.Histogram commitSeconds;
+  private final Metrics.Counter leaderChanges;
+  private final Map<Consistency, Metrics.Counter> readsByConsistency =
+      new EnumMap<>(Consistency.class);
+  private final Metrics.CounterFamily readFailures;
+  private final Metrics.Counter snapshotChunksSent;
+  private final Metrics.Counter snapshotBytesSent;
+  private final Metrics.Counter snapshotChunksReceived;
+  private final Metrics.Counter snapshotBytesReceived;
+  private final Metrics.Counter readIndexForwarded;
+  private final Metrics.Counter readIndexAnswered;
+  private final SnapshotTimer snapshots;
+  // Commit latency on a leader: the last index of each round's appends, with the time the round
+  // started processing, until the commit index passes it. Touched only on the loop thread.
+  private final long[] appendedIndex = new long[COMMIT_SAMPLES];
+  private final long[] appendedAt = new long[COMMIT_SAMPLES];
+  private int appendedHead;
+  private int appendedCount;
+  private long appendedTerm;
   private final Thread thread;
   // Leadership transfers waiting for an outcome. Touched only on the loop thread.
   private final List<TransferWatch> transfers = new ArrayList<>();
@@ -115,6 +142,28 @@ public final class NodeLoop implements AutoCloseable {
     this.log = log;
     this.onFatal = onFatal;
     this.inbox = new ArrayBlockingQueue<>(settings.inboxCapacity());
+    this.snapshotChunksSent =
+        metrics.counter(
+            "keel_snapshot_chunks_sent_total", "InstallSnapshot chunks sent to followers.");
+    this.snapshotBytesSent =
+        metrics.counter(
+            "keel_snapshot_bytes_sent_total", "Snapshot bytes sent to followers in chunks.");
+    this.snapshotChunksReceived =
+        metrics.counter(
+            "keel_snapshot_chunks_received_total",
+            "InstallSnapshot chunks received from a leader.");
+    this.snapshotBytesReceived =
+        metrics.counter(
+            "keel_snapshot_bytes_received_total", "Snapshot bytes received from a leader.");
+    this.readIndexForwarded =
+        metrics.counter(
+            "keel_read_index_forwarded_total",
+            "Batches of linearizable reads this follower sent to its leader to confirm.");
+    this.readIndexAnswered =
+        metrics.counter(
+            "keel_read_index_answered_total",
+            "Batches of follower reads this leader answered with a read index.");
+    this.snapshots = new SnapshotTimer(metrics);
     this.replica =
         new Replica(
             id,
@@ -123,8 +172,13 @@ public final class NodeLoop implements AutoCloseable {
             new ObservedStorage(storage, metrics),
             machine,
             new SecureRandom(),
-            transport,
-            snapshotEvery);
+            m -> {
+              countOutgoing(m);
+              transport.accept(m);
+            },
+            snapshotEvery,
+            snapshots);
+    snapshots.bytes = replica.node().latestSnapshot().map(sn -> sn.data().size()).orElse(0L);
     this.proposals = metrics.counter("keel_proposals_total", "Writes proposed on this node.");
     this.reads = metrics.counter("keel_reads_total", "Reads submitted on this node.");
     this.overloaded =
@@ -136,6 +190,24 @@ public final class NodeLoop implements AutoCloseable {
         metrics.histogram("keel_proposal_seconds", "Time from proposal to commit and apply.");
     this.readSeconds =
         metrics.histogram("keel_read_seconds", "Time from read request to a safe answer.");
+    this.commitSeconds =
+        metrics.histogram(
+            "keel_raft_commit_seconds",
+            "On a leader, time from appending a batch of entries to a quorum holding them.");
+    this.leaderChanges =
+        metrics.counter(
+            "keel_raft_leader_changes_total", "Times this node saw a new leader, itself included.");
+    Metrics.CounterFamily byConsistency =
+        metrics.counters(
+            "keel_read_requests_total",
+            "Reads submitted on this node, by consistency.",
+            "consistency");
+    for (Consistency c : Consistency.values()) {
+      readsByConsistency.put(c, byConsistency.get(c.name().toLowerCase(Locale.ROOT)));
+    }
+    this.readFailures =
+        metrics.counters(
+            "keel_read_failures_total", "Reads that got no value, by reason.", "reason");
     metrics.gauge("keel_raft_term", "Current term.", () -> status.term());
     metrics.gauge(
         "keel_raft_leader", "1 if this node is the leader.", () -> isLeader(status) ? 1 : 0);
@@ -144,6 +216,34 @@ public final class NodeLoop implements AutoCloseable {
     metrics.gauge("keel_raft_last_index", "Last index in the log.", () -> status.lastIndex());
     metrics.gauge(
         "keel_raft_snapshot_index", "Index of the latest snapshot.", () -> status.snapshotIndex());
+    metrics.gauge(
+        "keel_raft_apply_lag_entries",
+        "Committed entries not yet applied to the state machine.",
+        () -> status.commitIndex() - status.appliedIndex());
+    metrics.gauges(
+        "keel_replication_follower_match_index",
+        "On a leader, the highest index each follower holds in step with it.",
+        "follower",
+        () -> {
+          Map<String, Long> m = new HashMap<>();
+          for (RaftNode.FollowerState f : status.followers()) {
+            m.put(f.id(), f.match());
+          }
+          return m;
+        });
+    metrics.gauges(
+        "keel_replication_follower_lag_entries",
+        "On a leader, how many entries each follower is behind its log.",
+        "follower",
+        () -> status.followerLag());
+    metrics.gauge(
+        "keel_replication_max_lag_entries",
+        "On a leader, the most entries any follower is behind; 0 elsewhere.",
+        () -> status.maxFollowerLag());
+    metrics.gauge(
+        "keel_replication_followers_snapshotting",
+        "On a leader, followers so far behind that they are being sent a snapshot.",
+        () -> status.followers().stream().filter(RaftNode.FollowerState::snapshot).count());
     metrics.gauge("keel_inbox_depth", "Tasks waiting for the event loop.", inbox::size);
     metrics.gauge(
         "keel_pending_writes",
@@ -167,6 +267,10 @@ public final class NodeLoop implements AutoCloseable {
 
   /** Hands a peer message to the loop; dropped if the loop is overloaded. */
   public void receive(Message m) {
+    if (m instanceof Message.SnapshotRequest sr) {
+      snapshotChunksReceived.inc();
+      snapshotBytesReceived.add(sr.data().length);
+    }
     if (!submit(() -> replica.receive(m))) {
       overloaded.inc();
     }
@@ -242,6 +346,7 @@ public final class NodeLoop implements AutoCloseable {
    */
   public <T> CompletableFuture<ReadResult<T>> read(Consistency consistency, Supplier<T> query) {
     reads.inc();
+    readsByConsistency.get(consistency).inc();
     CompletableFuture<ReadResult<T>> f = new CompletableFuture<>();
     long start = System.nanoTime();
     Runnable task;
@@ -259,14 +364,20 @@ public final class NodeLoop implements AutoCloseable {
                         switch (o) {
                           case ReadOutcome.Served s ->
                               new ReadResult.Value<>(query.get(), s.index());
-                          case ReadOutcome.NotLeader n ->
-                              new ReadResult.NotLeader<>(n.leaderHint());
-                          case ReadOutcome.Failed x -> new ReadResult.Failed<>(x.reason());
+                          case ReadOutcome.NotLeader n -> {
+                            readFailures.get("not_leader").inc();
+                            yield new ReadResult.NotLeader<>(n.leaderHint());
+                          }
+                          case ReadOutcome.Failed x -> {
+                            readFailures.get("unconfirmed").inc();
+                            yield new ReadResult.Failed<>(x.reason());
+                          }
                         });
                   });
     }
     if (!submit(task)) {
       overloaded.inc();
+      readFailures.get("overloaded").inc();
       f.complete(new ReadResult.Failed<>(OVERLOADED + ": the event loop's queue is full"));
     }
     return f;
@@ -452,8 +563,11 @@ public final class NodeLoop implements AutoCloseable {
             nextTick = now + tickNanos;
           }
         }
+        long processing = System.nanoTime();
+        noteAppends(processing);
         replica.process();
         publishStatus();
+        noteCommits();
         completeOutcomes();
         checkTransfers();
       }
@@ -489,6 +603,116 @@ public final class NodeLoop implements AutoCloseable {
     doneOutcomes.clear();
   }
 
+  /** Counts what goes out to peers. Runs on the loop thread. */
+  private void countOutgoing(Message m) {
+    switch (m) {
+      case Message.SnapshotRequest sr -> {
+        snapshotChunksSent.inc();
+        snapshotBytesSent.add(sr.data().length);
+      }
+      case Message.ReadIndexRequest r -> readIndexForwarded.inc();
+      case Message.ReadIndexResponse r -> readIndexAnswered.inc();
+      default -> {}
+    }
+  }
+
+  /**
+   * On a leader, remembers the last index this round appended with the time it started processing.
+   * A new term or a lost leadership drops what was waiting: those entries commit, if they do, under
+   * another leader.
+   */
+  private void noteAppends(long now) {
+    RaftNode node = replica.node();
+    if (node.role() != RaftNode.Role.LEADER || node.term() != appendedTerm) {
+      appendedCount = 0;
+      appendedTerm = node.role() == RaftNode.Role.LEADER ? node.term() : 0;
+      if (appendedTerm == 0) {
+        return;
+      }
+    }
+    long last = node.log().lastIndex();
+    long newest =
+        appendedCount == 0
+            ? node.commitIndex()
+            : appendedIndex[(appendedHead + appendedCount - 1) % COMMIT_SAMPLES];
+    if (last <= newest) {
+      return;
+    }
+    if (appendedCount == COMMIT_SAMPLES) {
+      appendedIndex[(appendedHead + appendedCount - 1) % COMMIT_SAMPLES] = last;
+      return;
+    }
+    int slot = (appendedHead + appendedCount) % COMMIT_SAMPLES;
+    appendedIndex[slot] = last;
+    appendedAt[slot] = now;
+    appendedCount++;
+  }
+
+  /** Records the commit latency of every remembered round the commit index has now passed. */
+  private void noteCommits() {
+    if (appendedCount == 0) {
+      return;
+    }
+    long commit = status.commitIndex();
+    long now = System.nanoTime();
+    while (appendedCount > 0 && appendedIndex[appendedHead] <= commit) {
+      commitSeconds.observeNanos(now - appendedAt[appendedHead]);
+      appendedHead = (appendedHead + 1) % COMMIT_SAMPLES;
+      appendedCount--;
+    }
+  }
+
+  /** Times the snapshots the replica takes and restores; called on the loop thread. */
+  private static final class SnapshotTimer implements Replica.Listener {
+    private final Metrics.Counter taken;
+    private final Metrics.Counter restored;
+    private final Metrics.Histogram takeSeconds;
+    private final Metrics.Histogram restoreSeconds;
+    private volatile long bytes;
+    private long started;
+
+    SnapshotTimer(Metrics metrics) {
+      this.taken = metrics.counter("keel_snapshots_taken_total", "Snapshots this node took.");
+      this.restored =
+          metrics.counter(
+              "keel_snapshots_restored_total", "Snapshots from a leader this node restored.");
+      this.takeSeconds =
+          metrics.histogram(
+              "keel_snapshot_take_seconds",
+              "Time to write the state machine to a snapshot and compact the log.");
+      this.restoreSeconds =
+          metrics.histogram(
+              "keel_snapshot_restore_seconds",
+              "Time to replace the state machine from a received snapshot.");
+      metrics.gauge(
+          "keel_snapshot_bytes", "Size of this node's latest snapshot data.", () -> bytes);
+    }
+
+    @Override
+    public void snapshotStarting() {
+      started = System.nanoTime();
+    }
+
+    @Override
+    public void snapshotTaken(long index, long size) {
+      takeSeconds.observeNanos(System.nanoTime() - started);
+      taken.inc();
+      bytes = size;
+    }
+
+    @Override
+    public void restoreStarting() {
+      started = System.nanoTime();
+    }
+
+    @Override
+    public void restored(long index, long size) {
+      restoreSeconds.observeNanos(System.nanoTime() - started);
+      restored.inc();
+      bytes = size;
+    }
+  }
+
   private void publishStatus() {
     NodeStatus prev = status;
     var s = replica.status();
@@ -504,7 +728,8 @@ public final class NodeLoop implements AutoCloseable {
             s.lastIndex(),
             s.snapshotIndex(),
             node.config(),
-            node.configIndex());
+            node.configIndex(),
+            node.followers());
     status = next;
     if (prev == null) {
       log.info(
@@ -516,6 +741,9 @@ public final class NodeLoop implements AutoCloseable {
           "snapshot_index",
           next.snapshotIndex());
       return;
+    }
+    if (!next.leader().isEmpty() && !next.leader().equals(prev.leader())) {
+      leaderChanges.inc();
     }
     if (prev.role() != next.role()
         || prev.term() != next.term()

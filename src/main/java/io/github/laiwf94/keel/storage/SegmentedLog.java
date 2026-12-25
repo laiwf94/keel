@@ -442,6 +442,15 @@ final class SegmentedLog implements AutoCloseable {
     return segments.size();
   }
 
+  /** Bytes the segments in the index take on disk, headers and entries below the floor included. */
+  long bytes() {
+    long n = 0;
+    for (Segment s : segments) {
+      n += s.size;
+    }
+    return n;
+  }
+
   /**
    * Appends entries. The first may start at or before the last index, in which case everything from
    * that index on is replaced.

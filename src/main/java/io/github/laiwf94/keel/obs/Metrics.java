@@ -2,17 +2,21 @@ package io.github.laiwf94.keel.obs;
 
 import java.math.BigDecimal;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.DoubleAdder;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /** Counters, gauges and histograms rendered in the Prometheus text exposition format. */
 public final class Metrics {
   /** Anything that can render itself in the exposition format. */
-  public sealed interface Metric permits Counter, Histogram, Gauge, CounterFunction {
+  public sealed interface Metric
+      permits Counter, Histogram, Gauge, CounterFunction, CounterFamily, GaugeFamily {
     void render(StringBuilder sb, String name);
 
     String help();
@@ -142,6 +146,88 @@ public final class Metrics {
     }
   }
 
+  /**
+   * Counters that share a name and differ in the value of one label, such as reads by consistency.
+   * A series appears once it is first asked for.
+   */
+  public static final class CounterFamily implements Metric {
+    private final String help;
+    private final String label;
+    private final Map<String, Counter> series = new ConcurrentSkipListMap<>();
+
+    CounterFamily(String help, String label) {
+      this.help = help;
+      this.label = label;
+    }
+
+    /** The counter for {@code value} of the label, created at zero the first time. */
+    public Counter get(String value) {
+      return series.computeIfAbsent(value, v -> new Counter(help));
+    }
+
+    @Override
+    public void render(StringBuilder sb, String name) {
+      for (Map.Entry<String, Counter> e : series.entrySet()) {
+        labelled(sb, name, label, e.getKey()).append(e.getValue().get()).append('\n');
+      }
+    }
+
+    @Override
+    public String help() {
+      return help;
+    }
+
+    @Override
+    public String type() {
+      return "counter";
+    }
+  }
+
+  /**
+   * Gauges that share a name and differ in the value of one label, read together from one supplier
+   * at each scrape, such as the replication lag of each follower. A label value the supplier stops
+   * returning disappears from the output.
+   */
+  record GaugeFamily(String help, String label, Supplier<Map<String, ? extends Number>> values)
+      implements Metric {
+    @Override
+    public void render(StringBuilder sb, String name) {
+      for (Map.Entry<String, ? extends Number> e : new TreeMap<>(values.get()).entrySet()) {
+        labelled(sb, name, label, e.getKey())
+            .append(format(e.getValue().doubleValue()))
+            .append('\n');
+      }
+    }
+
+    @Override
+    public String type() {
+      return "gauge";
+    }
+  }
+
+  private static final Pattern NAME = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
+
+  private static StringBuilder labelled(StringBuilder sb, String name, String label, String value) {
+    sb.append(name).append('{').append(label).append("=\"");
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      switch (ch) {
+        case '\\' -> sb.append("\\\\");
+        case '"' -> sb.append("\\\"");
+        case '\n' -> sb.append("\\n");
+        default -> sb.append(ch);
+      }
+    }
+    return sb.append("\"} ");
+  }
+
+  private static String checkLabel(String label) {
+    if (!NAME.matcher(label).matches() || label.startsWith("__") || label.equals("le")) {
+      throw new IllegalArgumentException("not a usable label name: " + label);
+    }
+    return label;
+  }
+
   private final Map<String, Metric> metrics = new ConcurrentSkipListMap<>();
 
   /** A counter whose value is read from elsewhere, such as the transport's own counters. */
@@ -159,6 +245,21 @@ public final class Metrics {
 
   public void gauge(String name, String help, DoubleSupplier value) {
     metrics.put(name, new Gauge(help, value));
+  }
+
+  /** Counters named {@code name} that differ in the value of {@code label}. */
+  public CounterFamily counters(String name, String help, String label) {
+    checkLabel(label);
+    return (CounterFamily) metrics.computeIfAbsent(name, n -> new CounterFamily(help, label));
+  }
+
+  /**
+   * Gauges named {@code name}, one for each key of the map {@code values} returns at each scrape,
+   * with the key as the value of {@code label}.
+   */
+  public void gauges(
+      String name, String help, String label, Supplier<Map<String, ? extends Number>> values) {
+    metrics.put(name, new GaugeFamily(help, checkLabel(label), values));
   }
 
   static String format(double d) {

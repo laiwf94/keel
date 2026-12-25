@@ -259,6 +259,28 @@ public final class RaftNode {
     return Optional.ofNullable(latestSnapshot);
   }
 
+  /**
+   * What a leader knows about one follower: the highest index it holds that matches the leader's
+   * log, and whether the follower is so far behind that a snapshot is on its way to it.
+   */
+  public record FollowerState(String id, long match, boolean snapshot) {}
+
+  /**
+   * The followers and learners this leader replicates to, in configuration order. Empty unless this
+   * node leads.
+   */
+  public List<FollowerState> followers() {
+    if (role != Role.LEADER || progress.isEmpty()) {
+      return List.of();
+    }
+    List<FollowerState> out = new ArrayList<>(progress.size());
+    for (Map.Entry<String, Progress> e : progress.entrySet()) {
+      Progress pr = e.getValue();
+      out.add(new FollowerState(e.getKey(), pr.match, pr.state == Progress.State.SNAPSHOT));
+    }
+    return out;
+  }
+
   /** Advances logical time by one tick. */
   public void tick() {
     now++;

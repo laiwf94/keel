@@ -646,6 +646,15 @@ class FileStorageTest {
     assertEquals(entries(1, 1, 4), reopen(dir, SMALL).entries());
   }
 
+  /** Bytes the segment files in the log directory take. */
+  static long walBytes(Path dir) throws IOException {
+    long n = 0;
+    for (Path f : segments(dir)) {
+      n += Files.size(f);
+    }
+    return n;
+  }
+
   static Object fileKey(Path f) throws IOException {
     return Files.readAttributes(f, java.nio.file.attribute.BasicFileAttributes.class).fileKey();
   }
@@ -660,6 +669,12 @@ class FileStorageTest {
       s.append(entries(1, 20, 1));
       s.sync();
       assertEquals(10, s.segmentCount());
+      FileStorage.Stats full = s.stats();
+      assertEquals(10, full.segments());
+      assertEquals(walBytes(dir), full.logBytes());
+      assertEquals(0, full.snapshotBytes());
+      assertEquals(0, full.segmentsCompacted());
+      assertEquals(s.fsyncs(), full.fsyncs());
       Path kept = dir.resolve("wal").resolve(SegmentedLog.name(17));
       Object key = fileKey(kept);
       byte[] bytes = Files.readAllBytes(kept);
@@ -669,6 +684,12 @@ class FileStorageTest {
       assertEquals(3, s.segmentCount());
       assertEquals(7, s.segmentsCompacted());
       assertEquals(0, s.logRewrites());
+      FileStorage.Stats compacted = s.stats();
+      assertEquals(3, compacted.segments());
+      assertEquals(7, compacted.segmentsCompacted());
+      assertEquals(1, compacted.snapshotBytes());
+      assertEquals(0, compacted.logRewrites());
+      assertTrue(compacted.logBytes() < full.logBytes());
       // The snapshot file and its directory, then a directory fsync per deleted segment, which
       // the reaper makes after saveSnapshot returns.
       s.awaitDeletions();

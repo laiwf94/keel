@@ -116,4 +116,37 @@ class ObsTest {
     assertTrue(
         text.contains("# HELP keel_lat_seconds Latency.\n# TYPE keel_lat_seconds histogram"));
   }
+
+  @Test
+  void labelledFamiliesRenderOneSeriesPerLabelValue() {
+    Metrics m = new Metrics();
+    Metrics.CounterFamily reads = m.counters("keel_r_total", "Reads.", "mode");
+    reads.get("stale").inc();
+    reads.get("lease").add(4);
+    assertEquals(reads, m.counters("keel_r_total", "Reads.", "mode"));
+    assertEquals(4, reads.get("lease").get());
+    Map<String, Long> lag = new LinkedHashMap<>();
+    lag.put("n3", 7L);
+    lag.put("n\"2\\\n", 0L);
+    m.gauges("keel_lag", "Lag.", "follower", () -> lag);
+    String text = m.render();
+    List<String> lines = text.lines().toList();
+    int r = lines.indexOf("# TYPE keel_r_total counter");
+    assertEquals("# HELP keel_r_total Reads.", lines.get(r - 1));
+    assertEquals("keel_r_total{mode=\"lease\"} 4", lines.get(r + 1));
+    assertEquals("keel_r_total{mode=\"stale\"} 1", lines.get(r + 2));
+    int g = lines.indexOf("# TYPE keel_lag gauge");
+    // Escaped as the exposition format asks, and in label order.
+    assertEquals("keel_lag{follower=\"n\\\"2\\\\\\n\"} 0", lines.get(g + 1));
+    assertEquals("keel_lag{follower=\"n3\"} 7", lines.get(g + 2));
+    // A follower the supplier no longer returns leaves the output.
+    lag.clear();
+    String after = m.render();
+    assertTrue(after.contains("# TYPE keel_lag gauge\n# HELP keel_r_total"), after);
+    for (String bad : List.of("le", "__x", "1a", "a-b", "")) {
+      assertThrows(IllegalArgumentException.class, () -> m.counters("keel_c", "C.", bad), bad);
+      assertThrows(
+          IllegalArgumentException.class, () -> m.gauges("keel_g", "G.", bad, Map::of), bad);
+    }
+  }
 }
