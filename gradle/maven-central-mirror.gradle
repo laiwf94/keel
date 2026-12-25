@@ -1,0 +1,15 @@
+// Resolves plugins and dependencies from Google's mirror of Maven Central before the usual
+// repositories. The Docker build uses it on every other attempt, so a runner that Maven Central
+// rate-limits with 429 for minutes still gets its artifacts. The mirror serves the same files, and
+// gradle.lockfile pins every version either way.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+settingsEvaluated { settings ->
+  settings.pluginManagement.repositories {
+    maven { url = mirror }
+    gradlePluginPortal()
+  }
+}
+allprojects {
+  buildscript.repositories { maven { url = mirror } }
+  repositories { maven { url = mirror } }
+}

@@ -17,6 +17,7 @@ Added
 
 Fixed
 - `BackupApiTest` wrote outside the client, so an election during its writes failed it instead of costing a retry (#97).
+- The Docker build tries every other dependency download through Google's mirror of Maven Central, so a runner rate-limited by Maven Central for minutes still builds the image (#98).
 - `TlsRotationTest` records every change of role and term with the test's phase, to find the cause of its occasional election (#89, still open).
 
 ### Week 5 (2026-11-30 to 2026-12-06, finished 2026-12-21): pipelined sessions, back-pressure, follower reads and Linux benchmarks
