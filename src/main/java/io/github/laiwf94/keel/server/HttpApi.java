@@ -73,6 +73,11 @@ import java.util.regex.Pattern;
  * Every input is checked before anything is proposed: key length and characters, value size against
  * Content-Length before the body is read, header formats and tokens.
  *
+ * <p>With {@link Options#rateLimits()} set, every request but {@code /healthz} and {@code /metrics}
+ * is first charged to its client address and to the token it carries (see {@link RateLimiter}), and
+ * one over either limit is answered with 429, {@code Retry-After} in seconds and {@code
+ * Keel-Retry-After-Ms}, before anything else is read or proposed.
+ *
  * <p>Every request has an id: the client's {@code X-Request-Id} if it is 1 to 64 letters, digits,
  * dots, dashes or underscores, or a new UUID, sent back in the response. At debug level, and at
  * info level for a request that carries {@code Keel-Trace: true}, the id is logged at every stage
@@ -85,6 +90,7 @@ public final class HttpApi implements AutoCloseable {
    * Settings for the API: tokens, timeouts and the clock used to stamp commands.
    *
    * @param transferTimeout how long POST /v1/leader waits for the new leader to be known
+   * @param rateLimits request rates allowed per client address and per token
    */
   public record Options(
       Optional<String> clientToken,
@@ -92,7 +98,26 @@ public final class HttpApi implements AutoCloseable {
       Duration requestTimeout,
       Duration transferTimeout,
       Clock clock,
-      Duration watchProgress) {
+      Duration watchProgress,
+      RateLimiter.Limits rateLimits) {
+    /** Options with no rate limits. */
+    public Options(
+        Optional<String> clientToken,
+        Optional<String> adminToken,
+        Duration requestTimeout,
+        Duration transferTimeout,
+        Clock clock,
+        Duration watchProgress) {
+      this(
+          clientToken,
+          adminToken,
+          requestTimeout,
+          transferTimeout,
+          clock,
+          watchProgress,
+          RateLimiter.Limits.NONE);
+    }
+
     /** Options with watch progress lines every {@link #DEFAULT_WATCH_PROGRESS}. */
     public Options(
         Optional<String> clientToken,
@@ -206,6 +231,8 @@ public final class HttpApi implements AutoCloseable {
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final byte[] clientTokenHash;
   private final byte[] adminTokenHash;
+  private final RateLimiter limiter;
+  private final Metrics.CounterFamily rateLimited;
   private final Metrics.Counter requests;
   private final Metrics.Counter errors;
   private final Metrics.Counter watchesCompacted;
@@ -240,6 +267,26 @@ public final class HttpApi implements AutoCloseable {
     this.opts = opts;
     this.clientTokenHash = opts.clientToken().map(HttpApi::sha256).orElse(null);
     this.adminTokenHash = opts.adminToken().map(HttpApi::sha256).orElse(null);
+    this.limiter = new RateLimiter(opts.rateLimits());
+    this.rateLimited =
+        metrics.counters(
+            "keel_http_rate_limited_total",
+            "Requests refused with 429 by the per-client or per-token rate limit.",
+            "scope");
+    if (limiter.enabled()) {
+      metrics.gauges(
+          "keel_rate_limit_keys",
+          "Client addresses and tokens the rate limiter holds state for.",
+          "scope",
+          () ->
+              Map.of(
+                  "client", limiter.keys(RateLimiter.Scope.CLIENT),
+                  "token", limiter.keys(RateLimiter.Scope.TOKEN)));
+      metrics.counter(
+          "keel_rate_limit_overflow_total",
+          "Requests from new clients or tokens counted in the shared bucket of a full table.",
+          limiter::overflowed);
+    }
     this.requests = metrics.counter("keel_http_requests_total", "HTTP requests handled.");
     this.errors = metrics.counter("keel_http_errors_total", "HTTP responses with status 5xx.");
     this.watchesCompacted =
@@ -366,7 +413,10 @@ public final class HttpApi implements AutoCloseable {
     Log.Level done = forced ? Log.Level.INFO : Log.Level.DEBUG;
     Response r;
     try {
-      r = route(ex);
+      r = limit(ex);
+      if (r == null) {
+        r = route(ex);
+      }
       if (r == null) {
         // A watch or backup stream, already answered and ended.
         log.log(
@@ -418,6 +468,56 @@ public final class HttpApi implements AutoCloseable {
           (System.nanoTime() - start) / 1_000_000);
     }
     send(ex, r);
+  }
+
+  /**
+   * Charges the request to its client address and, when it carries the client or admin token, to
+   * that token; null when both admit it, else a 429 with {@code Retry-After} in whole seconds and
+   * {@code Keel-Retry-After-Ms} in milliseconds. Health checks and scrapes are never limited, so a
+   * busy client cannot make a node look down.
+   */
+  private Response limit(HttpExchange ex) {
+    if (!limiter.enabled()) {
+      return null;
+    }
+    String path = ex.getRequestURI().getRawPath();
+    if (path.equals("/healthz") || path.equals("/metrics")) {
+      return null;
+    }
+    RateLimiter.Decision d = limiter.acquire(ex.getRemoteAddress().getAddress(), tokenKey(ex));
+    if (d.admitted()) {
+      return null;
+    }
+    rateLimited.get(d.scope().label()).inc();
+    return Response.error(
+            429,
+            "rate limit exceeded for this "
+                + (d.scope() == RateLimiter.Scope.CLIENT ? "client address" : "token"))
+        .with("Retry-After", Long.toString(d.retryAfterSeconds()))
+        .with("Keel-Retry-After-Ms", Long.toString(d.retryAfterMillis()));
+  }
+
+  /**
+   * Which configured token the request carries, as the rate limiter's key: {@code client} or {@code
+   * admin}. A missing or wrong token has no key, so made-up tokens cannot fill the table; the
+   * client address limit still counts those requests.
+   */
+  private Optional<String> tokenKey(HttpExchange ex) {
+    if (clientTokenHash == null && adminTokenHash == null) {
+      return Optional.empty();
+    }
+    String h = ex.getRequestHeaders().getFirst("Authorization");
+    if (h == null || !h.startsWith("Bearer ")) {
+      return Optional.empty();
+    }
+    byte[] presented = sha256(h.substring(7));
+    if (clientTokenHash != null && MessageDigest.isEqual(presented, clientTokenHash)) {
+      return Optional.of("client");
+    }
+    if (adminTokenHash != null && MessageDigest.isEqual(presented, adminTokenHash)) {
+      return Optional.of("admin");
+    }
+    return Optional.empty();
   }
 
   private static void send(HttpExchange ex, Response r) {

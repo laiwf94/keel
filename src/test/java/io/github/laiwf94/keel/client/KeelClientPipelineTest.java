@@ -217,6 +217,84 @@ class KeelClientPipelineTest {
         0, KeelClient.retryAfterMs(response(Optional.of("Wed, 21 Oct 2026 07:28:00 GMT"))));
   }
 
+  @Test
+  void keelRetryAfterMsIsPreferredToRetryAfter() throws Exception {
+    fake = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    fake.createContext(
+        "/",
+        ex -> {
+          ex.getResponseHeaders().set("Keel-Retry-After-Ms", ex.getRequestURI().getQuery());
+          answer(ex, 429, "{}", "1");
+        });
+    fake.start();
+    try (HttpClient h = HttpClient.newHttpClient()) {
+      for (String[] c :
+          new String[][] {{"250", "250"}, {"0", "0"}, {"9999999", "60000"}, {"x", "1000"}}) {
+        HttpResponse<byte[]> r =
+            h.send(
+                HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + fake.getAddress().getPort() + "/?" + c[0]))
+                    .build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(Long.parseLong(c[1]), KeelClient.retryAfterMs(r), c[0]);
+      }
+    }
+  }
+
+  /**
+   * A 429 means the node did nothing: the client waits as long as it is asked and sends the request
+   * again to the same node, and gives up with the 429 once the wait would outlast its deadline.
+   */
+  @Test
+  void rateLimitedRequestsWaitAsToldOrGiveUp() throws Exception {
+    AtomicInteger limitedLeft = new AtomicInteger(3);
+    AtomicInteger waitMs = new AtomicInteger(40);
+    fake = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    fake.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+    fake.createContext(
+        "/v1/kv/",
+        ex -> {
+          attempts.incrementAndGet();
+          if (limitedLeft.getAndDecrement() > 0) {
+            ex.getResponseHeaders().set("Keel-Retry-After-Ms", Integer.toString(waitMs.get()));
+            answer(ex, 429, "{\"error\":\"rate limit exceeded for this client address\"}", "1");
+            return;
+          }
+          answer(ex, 404, "{\"error\":\"not found\"}", null);
+        });
+    fake.start();
+    URI at = URI.create("http://127.0.0.1:" + fake.getAddress().getPort());
+    try (KeelClient k =
+        new KeelClient(
+            new KeelClient.Options(
+                List.of(at), Optional.empty(), Duration.ofSeconds(1), Duration.ofSeconds(5)))) {
+      long t0 = System.nanoTime();
+      assertTrue(k.get("k", "stale").isEmpty());
+      long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+      // Three waits of 40 ms, not the whole second Retry-After rounds up to.
+      assertTrue(ms >= 120 && ms < 1000, ms + " ms");
+      assertEquals(4, attempts.get());
+      assertEquals(3, k.responses().get(429));
+    }
+
+    // A wait longer than the deadline ends the call at once with the node's answer.
+    limitedLeft.set(Integer.MAX_VALUE);
+    waitMs.set(30_000);
+    attempts.set(0);
+    try (KeelClient k =
+        new KeelClient(
+            new KeelClient.Options(
+                List.of(at), Optional.empty(), Duration.ofSeconds(1), Duration.ofSeconds(5)))) {
+      long t0 = System.nanoTime();
+      KeelException e = assertThrows(KeelException.class, () -> k.get("k", "stale"));
+      assertTrue(System.nanoTime() - t0 < TimeUnit.SECONDS.toNanos(4));
+      assertEquals(429, e.status());
+      assertFalse(e.outcomeUnknown());
+      assertTrue(e.getMessage().contains("rate limit exceeded"), e.getMessage());
+      assertEquals(1, attempts.get());
+    }
+  }
+
   private HttpResponse<byte[]> response(Optional<String> retryAfter) throws Exception {
     fake = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     fake.createContext("/", ex -> answer(ex, 503, "{}", retryAfter.orElse(null)));

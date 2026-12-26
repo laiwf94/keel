@@ -39,6 +39,7 @@ final class LocalCluster implements AutoCloseable {
   Optional<String> adminToken = Optional.empty();
   Duration requestTimeout = Duration.ofSeconds(3);
   KeelServer.Watches watches = KeelServer.Watches.DEFAULTS;
+  RateLimiter.Limits rateLimits = RateLimiter.Limits.NONE;
   Log.Level logLevel = Log.Level.DEBUG;
 
   /** Per node: the certificate files for mutual TLS between peers; plain TCP for nodes not here. */
@@ -140,6 +141,7 @@ final class LocalCluster implements AutoCloseable {
         1_000,
         logLevel,
         watches,
+        rateLimits,
         Optional.ofNullable(joins.get(id)));
   }
 

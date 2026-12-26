@@ -20,6 +20,7 @@ import io.github.laiwf94.keel.raft.SnapshotMeta;
 import io.github.laiwf94.keel.server.ClusterAccess;
 import io.github.laiwf94.keel.server.KeelServer;
 import io.github.laiwf94.keel.server.NodeLoop;
+import io.github.laiwf94.keel.server.RateLimiter;
 import io.github.laiwf94.keel.server.RestoreTest;
 import io.github.laiwf94.keel.storage.Backup;
 import java.io.ByteArrayOutputStream;
@@ -30,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -379,6 +381,48 @@ class MainTest {
     System.arraycopy(flags, 0, argv, 1, flags.length);
     return Main.serverConfig(
         new Main.Args(argv, 1, Map.of("KEEL_ID", "n1", "KEEL_SECRET", "sixteen bytes at least")));
+  }
+
+  /** Flags for a node that bootstraps on fixed loopback ports, with {@code extra} after them. */
+  private static String[] boot(String... extra) {
+    List<String> flags = new ArrayList<>(List.of(extra));
+    flags.addAll(
+        List.of("--bootstrap", "--peer-bind", "127.0.0.1:7000", "--http-bind", "127.0.0.1:8080"));
+    return flags.toArray(String[]::new);
+  }
+
+  @Test
+  void rateLimitFlags() throws Exception {
+    assertEquals(RateLimiter.Limits.NONE, server(boot()).rateLimits());
+    assertEquals(
+        new RateLimiter.Limits(
+            Optional.of(new RateLimiter.Rate(200, 200)), Optional.of(new RateLimiter.Rate(2.5, 7))),
+        server(boot("--client-rate", "200", "--token-rate", "2.5", "--token-burst", "7"))
+            .rateLimits());
+    assertEquals(
+        new RateLimiter.Limits(Optional.of(new RateLimiter.Rate(0.5, 1)), Optional.empty()),
+        Main.serverConfig(
+                new Main.Args(
+                    boot("server"),
+                    1,
+                    Map.of(
+                        "KEEL_ID", "n1",
+                        "KEEL_SECRET", "sixteen bytes at least",
+                        "KEEL_CLIENT_RATE", "0.5")))
+            .rateLimits());
+    for (String[] bad :
+        new String[][] {
+          {"--client-burst", "5"},
+          {"--client-rate", "fast"},
+          {"--client-rate", "0"},
+          {"--client-rate", "NaN"},
+          {"--token-rate", "10", "--token-burst", "0"},
+          {"--token-rate", "10", "--token-burst", "many"},
+        }) {
+      Main.UsageException e = assertThrows(Main.UsageException.class, () -> server(boot(bad)));
+      assertTrue(
+          e.getMessage().contains("-rate") || e.getMessage().contains("-burst"), e.getMessage());
+    }
   }
 
   @Test

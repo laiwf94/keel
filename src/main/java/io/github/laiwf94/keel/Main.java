@@ -18,6 +18,7 @@ import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.server.KeelServer;
 import io.github.laiwf94.keel.server.NodeLoop;
+import io.github.laiwf94.keel.server.RateLimiter;
 import io.github.laiwf94.keel.server.Restore;
 import io.github.laiwf94.keel.storage.Backup;
 import io.github.laiwf94.keel.storage.StorageException;
@@ -59,6 +60,9 @@ public final class Main {
                                    --bootstrap for a cluster of this node alone, or
                                    --join http://h:p,... --admin-token T to join a running one
                                    (--advertise-peer, --advertise-client: where others reach it)
+                                   --client-rate N, --token-rate N: requests a second allowed
+                                   per client address and per token, 429 beyond them
+                                   (--client-burst, --token-burst: one second's worth by default)
         put <key> <value>          write a value (--ttl 30s to make it expire)
         get <key>                  read a value (--consistency linearizable|lease|stale)
         delete <key>               delete a key
@@ -410,6 +414,7 @@ public final class Main {
         a.integer("max-sessions", 100_000),
         level,
         KeelServer.Watches.DEFAULTS,
+        new RateLimiter.Limits(rate(a, "client"), rate(a, "token")),
         join);
   }
 
@@ -453,6 +458,34 @@ public final class Main {
       throw new UsageException("--" + flag + ": endpoints must be all http:// or all https://");
     }
     return out;
+  }
+
+  /**
+   * {@code --<scope>-rate} requests a second, with bursts of {@code --<scope>-burst} or one
+   * second's worth; empty without a rate.
+   */
+  static Optional<RateLimiter.Rate> rate(Args a, String scope) throws UsageException {
+    Optional<String> rate = a.get(scope + "-rate");
+    if (rate.isEmpty()) {
+      if (a.get(scope + "-burst").isPresent()) {
+        throw new UsageException("--" + scope + "-burst needs --" + scope + "-rate");
+      }
+      return Optional.empty();
+    }
+    double perSecond;
+    try {
+      perSecond = Double.parseDouble(rate.get());
+    } catch (NumberFormatException e) {
+      throw new UsageException("--" + scope + "-rate must be a number of requests a second");
+    }
+    try {
+      if (a.get(scope + "-burst").isEmpty()) {
+        return Optional.of(RateLimiter.Rate.perSecond(perSecond));
+      }
+      return Optional.of(new RateLimiter.Rate(perSecond, a.integer(scope + "-burst", 1)));
+    } catch (IllegalArgumentException e) {
+      throw new UsageException("--" + scope + "-rate: " + e.getMessage());
+    }
   }
 
   private static NodeLoop.Settings loopSettings(int tickMs, int maxPendingWrites)

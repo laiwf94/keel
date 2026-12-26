@@ -653,6 +653,18 @@ public final class KeelClient implements AutoCloseable {
         }
         throw new KeelException.Conflict(currentVersion);
       }
+      if (s == 429) {
+        // Over this node's rate limit for the client's address or token. Nothing was done, so the
+        // request is sent again, to the same node, once the pause it asks for has passed.
+        lastError = text.trim();
+        long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        long pauseMs = Math.max(retryAfterMs(r), 1);
+        if (pauseMs > leftMs) {
+          break;
+        }
+        Thread.sleep(pauseMs);
+        continue;
+      }
       if (s == 503 || s == 504) {
         lastError = text.trim();
         unknown |= text.contains("unknown") || s == 504;
@@ -679,8 +691,19 @@ public final class KeelClient implements AutoCloseable {
     throw new KeelException("gave up: " + lastError, lastStatus, unknown);
   }
 
-  /** The pause a response's {@code Retry-After} asks for, in whole seconds; 0 without one. */
+  /**
+   * The pause a response asks for: {@code Keel-Retry-After-Ms} when it has one, else {@code
+   * Retry-After} in whole seconds; 0 without either. At most a minute.
+   */
   static long retryAfterMs(HttpResponse<?> r) {
+    Optional<String> ms = r.headers().firstValue("Keel-Retry-After-Ms");
+    if (ms.isPresent()) {
+      try {
+        return Math.min(Math.max(Long.parseLong(ms.get().trim()), 0), 60_000);
+      } catch (NumberFormatException e) {
+        // Fall back to Retry-After.
+      }
+    }
     Optional<String> v = r.headers().firstValue("Retry-After");
     if (v.isEmpty()) {
       return 0;

@@ -54,6 +54,7 @@ public final class KeelServer implements AutoCloseable {
    *     HTTP. Its CA file is not used: clients are not asked for certificates.
    * @param tlsReloadInterval how often the TLS files are checked for changes; zero to check only
    *     when {@link KeelServer#reloadTls()} is called
+   * @param rateLimits requests a second allowed per client address and per token on the client API
    * @param join for a node started outside the cluster, how it asks to be let in; empty for a
    *     founding node, or one an operator adds with {@code POST /v1/members}
    */
@@ -80,6 +81,7 @@ public final class KeelServer implements AutoCloseable {
       int maxSessions,
       Log.Level logLevel,
       Watches watches,
+      RateLimiter.Limits rateLimits,
       Optional<Join> join) {}
 
   /**
@@ -380,7 +382,8 @@ public final class KeelServer implements AutoCloseable {
                   c.requestTimeout(),
                   handoffTimeout(c.raft(), c.loop()),
                   Clock.systemUTC(),
-                  c.watches().progress()));
+                  c.watches().progress(),
+                  c.rateLimits()));
       TtlSweeper sweeper =
           new TtlSweeper(loop, kv, Clock.systemUTC(), TTL_SWEEP_INTERVAL, log, metrics);
       if (storage.tornBytesDropped() > 0) {

@@ -341,7 +341,7 @@ public final class Watch implements AutoCloseable {
       }
       throw new KeelException.Compacted(oldest);
     }
-    if (s == 503 || s == 504 || s == 307) {
+    if (s == 503 || s == 504 || s == 307 || s == 429) {
       failed(text, s);
       return;
     }
