@@ -212,6 +212,24 @@ Other endpoints are `DELETE /v1/kv/{key}`, `GET /v1/status`, `GET /v1/members`, 
 
 `GET /metrics` covers replication, storage, snapshots and the read path as well as requests. On the leader, `keel_replication_follower_lag_entries{follower="n2"}` and `keel_replication_follower_match_index` show how far behind each follower is, `keel_replication_max_lag_entries` the worst of them, and `keel_raft_commit_seconds` the time from appending a batch to a quorum holding it. Every node reports fsync time (`keel_storage_sync_seconds`), the log's size and segments, compaction, free space on the data directory's volume, the snapshots it took, stored, sent, received and restored with their durations and size, and reads by consistency with failures by reason. `examples/dashboards/keel.json` is a Grafana dashboard of them: import it and pick a Prometheus data source. A test runs three nodes, lets a follower fall 400 entries behind and catch up from a snapshot, checks the metrics show each step, and fails if the dashboard queries a metric no node serves or leaves out a replication, storage, snapshot or read metric.
 
+Every request has an id, the client's `X-Request-Id` (1 to 64 letters, digits, dots, dashes or underscores) or a new UUID, and the response carries it back. With `--log-level debug`, or for any request sent with `Keel-Trace: true` at the default info level, the node logs a `span` line with that id at each stage the request reaches, then the closing `http` line. A write traced on n3, the leader of three nodes started as above on one machine:
+
+```sh
+$ curl -s -X PUT -H 'X-Request-Id: order-17' -H 'Keel-Trace: true' --data paid localhost:8183/v1/kv/orders/17
+{"version":5}
+$ grep -h '"order-17"' n*.log
+{"ts":"2026-12-26T03:09:09.642707275Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"propose","index":5,"term":1,"us":1034}
+{"ts":"2026-12-26T03:09:09.643416810Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"persist","index":5,"us":1747}
+{"ts":"2026-12-26T03:09:09.644768961Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"replicate","index":5,"follower":"n1","us":3100}
+{"ts":"2026-12-26T03:09:09.644888493Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"commit","index":5,"us":3223}
+{"ts":"2026-12-26T03:09:09.645020731Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"replicate","index":5,"follower":"n2","us":3355}
+{"ts":"2026-12-26T03:09:09.645115195Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"apply","index":5,"us":3449}
+{"ts":"2026-12-26T03:09:09.646362961Z","level":"INFO","node":"n3","event":"span","request_id":"order-17","stage":"done","outcome":"applied","us":4695}
+{"ts":"2026-12-26T03:09:09.646676236Z","level":"INFO","node":"n3","event":"http","request_id":"order-17","method":"PUT","path":"/v1/kv/orders/17","status":200,"ms":5}
+```
+
+`us` counts microseconds since the request arrived. `persist` is the leader's own fsync, `replicate` comes once for each follower that acknowledges the entry, even after the commit, so a slow follower shows up, and `done` gives the outcome: `applied`, `not leader` on a follower that redirects, or why the write was refused or its outcome is unknown. A read logs one `read` span with the index it was served at.
+
 `POST /v1/leader?to=n2` hands leadership to n2 in about one round trip and answers with the new leader and term once it has taken over; without `to`, the most caught-up voter takes over. A node that stops on SIGTERM while it leads does the same before it closes its ports, so a rolling restart does not wait out an election timeout.
 
 `GET /v1/backup` (admin token) streams a backup of the live cluster from any node: the latest snapshot plus the log up to an index confirmed with ReadIndex, so it holds every write acknowledged before the request. The response carries the exact length and `Keel-Backup-Index`; the file starts with a JSON manifest (cluster id, node, index and term, snapshot index and size, members) and ends with the SHA-256 of everything before it. Writes carry on while it streams, and the node holds only a 64 KiB buffer for it whatever the size of the snapshot.

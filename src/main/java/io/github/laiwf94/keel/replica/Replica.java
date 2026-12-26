@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.function.Consumer;
@@ -37,6 +38,12 @@ import java.util.function.LongSupplier;
  * message leaves, and a client hears about a write only after it is committed and applied.
  */
 public final class Replica {
+  /**
+   * Traced writes held at once, beyond which applied ones are let go before every follower has
+   * acknowledged them, so a follower that is down does not make them pile up.
+   */
+  static final int MAX_TRACED = 1024;
+
   /**
    * Told about the snapshots a replica takes and restores, on the replica's thread, so a driver
    * with a clock can time them. Every method does nothing unless overridden.
@@ -60,6 +67,31 @@ public final class Replica {
     default void restored(long index, long bytes) {}
   }
 
+  /**
+   * Told, on the replica's thread, about each stage a traced write reaches on this leader, in this
+   * order: proposed, then persisted and replicated in any order (one call per follower that
+   * acknowledges it while this node leads), then committed and applied. A write that is not applied
+   * stops short; its callback says why. Every method does nothing unless overridden.
+   */
+  public interface Tracer {
+    Tracer NONE = new Tracer() {};
+
+    /** The write was appended to the leader's log at {@code index} in {@code term}. */
+    default void proposed(Trace t, long index, long term) {}
+
+    /** The leader's own fsync now covers the write. */
+    default void persisted(Trace t, long index) {}
+
+    /** {@code follower} acknowledged holding the write. */
+    default void replicated(Trace t, long index, String follower) {}
+
+    /** A quorum holds the write, so it is committed. */
+    default void committed(Trace t, long index) {}
+
+    /** The state machine applied the write. */
+    default void applied(Trace t, long index) {}
+  }
+
   private record Pending(long term, Consumer<Outcome> callback) {}
 
   private final RaftNode node;
@@ -72,6 +104,14 @@ public final class Replica {
   private final Map<Long, Consumer<ReadOutcome>> reads = new HashMap<>();
   private final TreeMap<Long, List<Consumer<ReadOutcome>>> readsAwaitingApply = new TreeMap<>();
   private long nextReadContext;
+  private Tracer tracer = Tracer.NONE;
+  // Traced writes by index, from their proposal until they are applied and every follower holds
+  // them (or more than MAX_TRACED are held), and how far each stage has been reported, so that an
+  // acknowledgement or a commit visits only the traced writes it newly covers.
+  private final TreeMap<Long, Trace> traced = new TreeMap<>();
+  private final Map<String, Long> replicatedUpTo = new HashMap<>();
+  private long persistedUpTo;
+  private long committedUpTo;
   private long appliedIndex;
   private Ready.Status status;
 
@@ -106,6 +146,18 @@ public final class Replica {
     this.transport = transport;
     this.listener = listener;
     this.node = new RaftNode(id, initial, opts, storage, random);
+    node.observe(
+        new RaftNode.Observer() {
+          @Override
+          public void matched(String follower, long match) {
+            traceReplicated(follower, match);
+          }
+
+          @Override
+          public void committed(long index) {
+            traceCommitted(index);
+          }
+        });
     this.status = node.status();
     this.appliedIndex = node.log().snapshot().index();
   }
@@ -141,6 +193,36 @@ public final class Replica {
    */
   public void propose(byte[] command, Consumer<Outcome> callback) {
     submit(() -> node.propose(command), callback);
+  }
+
+  /**
+   * Proposes a command as {@link #propose(byte[], Consumer)} does, and with a trace reports each
+   * stage it reaches to the {@link Tracer}.
+   */
+  public void propose(byte[] command, Optional<Trace> trace, Consumer<Outcome> callback) {
+    if (trace.isEmpty()) {
+      propose(command, callback);
+      return;
+    }
+    Trace t = trace.get();
+    submit(
+        () -> {
+          long index = node.propose(command);
+          traced.put(index, t);
+          tracer.proposed(t, index, node.term());
+          return index;
+        },
+        callback);
+  }
+
+  /** Traced writes held for stages still to report. */
+  int tracesHeld() {
+    return traced.size();
+  }
+
+  /** Sets who is told about the stages of traced writes; {@link Tracer#NONE} by default. */
+  public void trace(Tracer t) {
+    this.tracer = t;
   }
 
   /** Adds a server as a learner; the leader promotes it to voter once it has caught up. */
@@ -207,6 +289,7 @@ public final class Replica {
         }
       }
       storage.sync();
+      tracePersisted();
       node.markDurable();
       afterSync.forEach(transport);
       apply(r);
@@ -238,6 +321,9 @@ public final class Replica {
       for (Consumer<ReadOutcome> cb : readsAwaitingApply.pollFirstEntry().getValue()) {
         cb.accept(new ReadOutcome.Served(appliedIndex));
       }
+    }
+    if (!traced.isEmpty()) {
+      pruneTraces();
     }
     if (appliedIndex - node.log().snapshot().index() >= snapshotEvery) {
       compact();
@@ -280,6 +366,7 @@ public final class Replica {
       throw new UncheckedIOException("snapshot restore failed: " + e.getMessage(), e);
     }
     appliedIndex = s.meta().index();
+    traced.headMap(appliedIndex, true).clear();
     machine.restored(appliedIndex);
     listener.restored(appliedIndex, s.data().size());
     // Proposals the snapshot covers were either applied by others or overwritten; we cannot
@@ -299,20 +386,28 @@ public final class Replica {
     appliedIndex = e.index();
     // Anything proposed at a lower index that is still pending was overwritten by another leader.
     while (!pending.isEmpty() && pending.firstKey() < e.index()) {
-      pending.pollFirstEntry().getValue().callback().accept(new Outcome.Unknown("overwritten"));
+      Map.Entry<Long, Pending> lost = pending.pollFirstEntry();
+      traced.remove(lost.getKey());
+      lost.getValue().callback().accept(new Outcome.Unknown("overwritten"));
     }
     Pending p = pending.remove(e.index());
     if (p == null) {
       return;
     }
     if (p.term() == e.term()) {
+      Trace t = traced.get(e.index());
+      if (t != null) {
+        tracer.applied(t, e.index());
+      }
       p.callback().accept(new Outcome.Applied(e.index(), result));
     } else {
+      traced.remove(e.index());
       p.callback().accept(new Outcome.Unknown("overwritten by another leader"));
     }
   }
 
   private void failPending(String reason) {
+    resetTraces();
     if (pending.isEmpty()) {
       return;
     }
@@ -321,5 +416,66 @@ public final class Replica {
     for (Pending p : all) {
       p.callback().accept(new Outcome.Unknown(reason));
     }
+  }
+
+  private void resetTraces() {
+    traced.clear();
+    replicatedUpTo.clear();
+    persistedUpTo = 0;
+    committedUpTo = 0;
+  }
+
+  /**
+   * Lets go of applied traced writes that every follower now holds, and of the oldest applied ones
+   * while more than {@link #MAX_TRACED} are held.
+   */
+  private void pruneTraces() {
+    long held = Long.MAX_VALUE;
+    for (RaftNode.FollowerState f : node.followers()) {
+      held = Math.min(held, f.match());
+    }
+    while (!traced.isEmpty()) {
+      long first = traced.firstKey();
+      if (first > appliedIndex || (first > held && traced.size() <= MAX_TRACED)) {
+        return;
+      }
+      traced.pollFirstEntry();
+    }
+  }
+
+  /** Reports the traced writes this node's next fsync makes durable. */
+  private void tracePersisted() {
+    if (traced.isEmpty()) {
+      return;
+    }
+    long last = node.log().lastIndex();
+    for (Map.Entry<Long, Trace> e : traced.subMap(persistedUpTo, false, last, true).entrySet()) {
+      tracer.persisted(e.getValue(), e.getKey());
+    }
+    persistedUpTo = Math.max(persistedUpTo, last);
+  }
+
+  private void traceReplicated(String follower, long match) {
+    if (traced.isEmpty()) {
+      return;
+    }
+    long from = replicatedUpTo.getOrDefault(follower, 0L);
+    if (match <= from) {
+      return;
+    }
+    for (Map.Entry<Long, Trace> e : traced.subMap(from, false, match, true).entrySet()) {
+      tracer.replicated(e.getValue(), e.getKey(), follower);
+    }
+    replicatedUpTo.put(follower, match);
+  }
+
+  private void traceCommitted(long index) {
+    if (traced.isEmpty() || index <= committedUpTo) {
+      return;
+    }
+    for (Map.Entry<Long, Trace> e : traced.subMap(committedUpTo, false, index, true).entrySet()) {
+      tracer.committed(e.getValue(), e.getKey());
+    }
+    committedUpTo = index;
   }
 }

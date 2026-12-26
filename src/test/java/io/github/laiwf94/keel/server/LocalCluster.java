@@ -39,6 +39,7 @@ final class LocalCluster implements AutoCloseable {
   Optional<String> adminToken = Optional.empty();
   Duration requestTimeout = Duration.ofSeconds(3);
   KeelServer.Watches watches = KeelServer.Watches.DEFAULTS;
+  Log.Level logLevel = Log.Level.DEBUG;
 
   /** Per node: the certificate files for mutual TLS between peers; plain TCP for nodes not here. */
   final Map<String, Tls.Files> peerTls = new java.util.HashMap<>();
@@ -137,7 +138,7 @@ final class LocalCluster implements AutoCloseable {
         requestTimeout,
         60_000,
         1_000,
-        Log.Level.DEBUG,
+        logLevel,
         watches,
         Optional.ofNullable(joins.get(id)));
   }

@@ -32,6 +32,11 @@ public final class Log {
     this.min = min;
   }
 
+  /** Whether lines at {@code level} are written. */
+  public boolean enabled(Level level) {
+    return level.compareTo(min) >= 0;
+  }
+
   public void debug(String event, Object... kv) {
     log(Level.DEBUG, event, kv);
   }
@@ -63,7 +68,7 @@ public final class Log {
   }
 
   public void log(Level level, String event, Object... kv) {
-    if (level.compareTo(min) < 0) {
+    if (!enabled(level)) {
       return;
     }
     if (kv.length % 2 != 0) {

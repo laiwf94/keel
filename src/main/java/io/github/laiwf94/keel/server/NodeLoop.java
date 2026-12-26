@@ -18,6 +18,7 @@ import io.github.laiwf94.keel.replica.Outcome;
 import io.github.laiwf94.keel.replica.ReadOutcome;
 import io.github.laiwf94.keel.replica.Replica;
 import io.github.laiwf94.keel.replica.StateMachine;
+import io.github.laiwf94.keel.replica.Trace;
 import io.github.laiwf94.keel.storage.Backup;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -178,6 +179,7 @@ public final class NodeLoop implements AutoCloseable {
             },
             snapshotEvery,
             snapshots);
+    replica.trace(new SpanLog());
     snapshots.bytes = replica.node().latestSnapshot().map(sn -> sn.data().size()).orElse(0L);
     this.proposals = metrics.counter("keel_proposals_total", "Writes proposed on this node.");
     this.reads = metrics.counter("keel_reads_total", "Reads submitted on this node.");
@@ -284,13 +286,26 @@ public final class NodeLoop implements AutoCloseable {
    * latency of the writes already admitted from growing with the backlog.
    */
   public CompletableFuture<Outcome> propose(byte[] command) {
+    return propose(command, Optional.empty());
+  }
+
+  /**
+   * Proposes a command as {@link #propose(byte[])} does. With a trace, each stage the write reaches
+   * on this node is logged as a {@code span} line with the trace's request id: {@code propose},
+   * {@code persist}, {@code replicate} (once per follower), {@code commit}, {@code apply}, and
+   * {@code done} with the outcome. Each line carries {@code us}, the microseconds since the request
+   * arrived. A forced trace logs at info level, any other at debug.
+   */
+  public CompletableFuture<Outcome> propose(byte[] command, Optional<Trace> trace) {
     proposals.inc();
     int max = settings.maxPendingWrites();
     if (pendingWrites.incrementAndGet() > max) {
       pendingWrites.decrementAndGet();
       shed.inc();
-      return CompletableFuture.completedFuture(
-          new Outcome.Rejected(OVERLOADED + ": " + max + " writes are waiting to commit"));
+      Outcome refused =
+          new Outcome.Rejected(OVERLOADED + ": " + max + " writes are waiting to commit");
+      trace.ifPresent(t -> span(t, "done", "outcome", describe(refused)));
+      return CompletableFuture.completedFuture(refused);
     }
     // The count drops before the outcome is handed back, so a caller that sends its next write as
     // soon as one is answered is never refused for its own earlier write.
@@ -298,11 +313,72 @@ public final class NodeLoop implements AutoCloseable {
         cb ->
             replica.propose(
                 command,
+                trace,
                 o -> {
                   pendingWrites.decrementAndGet();
+                  trace.ifPresent(t -> span(t, "done", "outcome", describe(o)));
                   cb.accept(o);
                 }),
-        pendingWrites::decrementAndGet);
+        () -> {
+          pendingWrites.decrementAndGet();
+          trace.ifPresent(
+              t -> span(t, "done", "outcome", "rejected: the event loop's queue is full"));
+        });
+  }
+
+  /** An outcome in a few words, for a span line. */
+  static String describe(Outcome o) {
+    return switch (o) {
+      case Outcome.Applied a -> "applied";
+      case Outcome.Rejected r -> "rejected: " + r.reason();
+      case Outcome.NotLeader n -> "not leader";
+      case Outcome.Unknown u -> "unknown: " + u.reason();
+    };
+  }
+
+  /** Logs one stage of a traced request. */
+  private void span(Trace t, String stage, Object... kv) {
+    Log.Level level = t.forced() ? Log.Level.INFO : Log.Level.DEBUG;
+    if (!log.enabled(level)) {
+      return;
+    }
+    Object[] fields = new Object[6 + kv.length];
+    fields[0] = "request_id";
+    fields[1] = t.requestId();
+    fields[2] = "stage";
+    fields[3] = stage;
+    System.arraycopy(kv, 0, fields, 4, kv.length);
+    fields[fields.length - 2] = "us";
+    fields[fields.length - 1] = (System.nanoTime() - t.startNanos()) / 1_000;
+    log.log(level, "span", fields);
+  }
+
+  /** Logs the stages of traced writes as the replica reports them. Runs on the loop thread. */
+  private final class SpanLog implements Replica.Tracer {
+    @Override
+    public void proposed(Trace t, long index, long term) {
+      span(t, "propose", "index", index, "term", term);
+    }
+
+    @Override
+    public void persisted(Trace t, long index) {
+      span(t, "persist", "index", index);
+    }
+
+    @Override
+    public void replicated(Trace t, long index, String follower) {
+      span(t, "replicate", "index", index, "follower", follower);
+    }
+
+    @Override
+    public void committed(Trace t, long index) {
+      span(t, "commit", "index", index);
+    }
+
+    @Override
+    public void applied(Trace t, long index) {
+      span(t, "apply", "index", index);
+    }
   }
 
   /** Writes proposed on this node and not yet answered. */
@@ -345,6 +421,42 @@ public final class NodeLoop implements AutoCloseable {
    * runs on the loop thread, so it may read the state machine directly.
    */
   public <T> CompletableFuture<ReadResult<T>> read(Consistency consistency, Supplier<T> query) {
+    return read(consistency, query, Optional.empty());
+  }
+
+  /**
+   * Runs a read as {@link #read(Consistency, Supplier)} does. With a trace, logs a {@code span}
+   * line with stage {@code read} once the read is answered, with the index it was served at or why
+   * it was not.
+   */
+  public <T> CompletableFuture<ReadResult<T>> read(
+      Consistency consistency, Supplier<T> query, Optional<Trace> trace) {
+    CompletableFuture<ReadResult<T>> f = readUntraced(consistency, query);
+    if (trace.isEmpty()) {
+      return f;
+    }
+    Trace t = trace.get();
+    return f.thenApply(
+        r -> {
+          switch (r) {
+            case ReadResult.Value<T> v ->
+                span(
+                    t,
+                    "read",
+                    "consistency",
+                    consistency.name().toLowerCase(Locale.ROOT),
+                    "index",
+                    v.appliedIndex());
+            case ReadResult.NotLeader<T> n ->
+                span(t, "read", "outcome", "not leader", "leader", n.leaderHint().orElse(""));
+            case ReadResult.Failed<T> x -> span(t, "read", "outcome", x.reason());
+          }
+          return r;
+        });
+  }
+
+  private <T> CompletableFuture<ReadResult<T>> readUntraced(
+      Consistency consistency, Supplier<T> query) {
     reads.inc();
     readsByConsistency.get(consistency).inc();
     CompletableFuture<ReadResult<T>> f = new CompletableFuture<>();

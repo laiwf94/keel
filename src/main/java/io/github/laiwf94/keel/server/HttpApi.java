@@ -16,6 +16,7 @@ import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.replica.Outcome;
+import io.github.laiwf94.keel.replica.Trace;
 import io.github.laiwf94.keel.storage.Backup;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -71,6 +72,13 @@ import java.util.regex.Pattern;
  *
  * Every input is checked before anything is proposed: key length and characters, value size against
  * Content-Length before the body is read, header formats and tokens.
+ *
+ * <p>Every request has an id: the client's {@code X-Request-Id} if it is 1 to 64 letters, digits,
+ * dots, dashes or underscores, or a new UUID, sent back in the response. At debug level, and at
+ * info level for a request that carries {@code Keel-Trace: true}, the id is logged at every stage
+ * of the request: {@code span} lines for a write's proposal, the leader's fsync, each follower's
+ * acknowledgement, the commit, the apply and the outcome, or for the point a read was served, and
+ * the closing {@code http} line.
  */
 public final class HttpApi implements AutoCloseable {
   /**
@@ -181,6 +189,10 @@ public final class HttpApi implements AutoCloseable {
   private static final Set<String> DELETE_FIELDS = Set.of("key");
 
   private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
+
+  /** The exchange attribute that holds a request's trace, when it is traced. */
+  private static final String TRACE = "keel.trace";
+
   private static final Pattern VERSION = Pattern.compile("\"?(\\d{1,18})\"?");
 
   private final NodeLoop loop;
@@ -347,12 +359,18 @@ public final class HttpApi implements AutoCloseable {
     }
     // Set here too because a watch stream sends its headers itself.
     ex.getResponseHeaders().set("X-Request-Id", requestId);
+    boolean forced = "true".equals(ex.getRequestHeaders().getFirst("Keel-Trace"));
+    if (forced || log.enabled(Log.Level.DEBUG)) {
+      ex.setAttribute(TRACE, new Trace(requestId, start, forced));
+    }
+    Log.Level done = forced ? Log.Level.INFO : Log.Level.DEBUG;
     Response r;
     try {
       r = route(ex);
       if (r == null) {
         // A watch or backup stream, already answered and ended.
-        log.debug(
+        log.log(
+            done,
             "http",
             "request_id",
             requestId,
@@ -385,7 +403,8 @@ public final class HttpApi implements AutoCloseable {
           "ms",
           (System.nanoTime() - start) / 1_000_000);
     } else {
-      log.debug(
+      log.log(
+          done,
           "http",
           "request_id",
           requestId,
@@ -748,7 +767,8 @@ public final class HttpApi implements AutoCloseable {
 
   private Response get(HttpExchange ex, String key) throws BadRequest {
     Consistency consistency = consistency(query(ex));
-    ReadResult<Optional<KvMachine.Value>> r = await(loop.read(consistency, () -> kv.get(key)));
+    ReadResult<Optional<KvMachine.Value>> r =
+        await(loop.read(consistency, () -> kv.get(key), trace(ex)));
     return switch (r) {
       case ReadResult.Value<Optional<KvMachine.Value>> v -> {
         if (v.value().isEmpty()) {
@@ -821,7 +841,9 @@ public final class HttpApi implements AutoCloseable {
     ReadResult<KvMachine.Page> r =
         await(
             loop.read(
-                consistency, () -> kv.scan(range, from, pageLimit, SCAN_PAGE_BYTES, keysOnly)));
+                consistency,
+                () -> kv.scan(range, from, pageLimit, SCAN_PAGE_BYTES, keysOnly),
+                trace(ex)));
     return switch (r) {
       case ReadResult.Value<KvMachine.Page> v ->
           scanResponse(v.value(), keysOnly)
@@ -1016,7 +1038,7 @@ public final class HttpApi implements AutoCloseable {
             ttlMs == 0
                 ? Command.put(now(), s.client(), s.seq(), key, value, expected)
                 : Command.putWithTtl(now(), s.client(), s.seq(), key, value, expected, ttlMs));
-    return writeOutcome(ex, await(loop.propose(c.encode())), "version");
+    return writeOutcome(ex, await(loop.propose(c.encode(), trace(ex))), "version");
   }
 
   /** The {@code ttl_ms} parameter of a put, or 0 without one; nothing else is accepted. */
@@ -1045,7 +1067,7 @@ public final class HttpApi implements AutoCloseable {
     Session s = session(ex);
     long expected = expectedVersion(ex, false);
     Command c = s.acknowledging(Command.delete(now(), s.client(), s.seq(), key, expected));
-    return writeOutcome(ex, await(loop.propose(c.encode())), "deleted_version");
+    return writeOutcome(ex, await(loop.propose(c.encode(), trace(ex))), "deleted_version");
   }
 
   /**
@@ -1112,7 +1134,7 @@ public final class HttpApi implements AutoCloseable {
     } catch (IllegalArgumentException e) {
       throw new BadRequest(400, e.getMessage());
     }
-    Outcome o = await(loop.propose(c.encode()));
+    Outcome o = await(loop.propose(c.encode(), trace(ex)));
     if (!(o instanceof Outcome.Applied a)) {
       return failedWrite(ex, o);
     }
@@ -1227,7 +1249,7 @@ public final class HttpApi implements AutoCloseable {
   }
 
   private Response register(HttpExchange ex) throws BadRequest {
-    Outcome o = await(loop.propose(Command.register(now()).encode()));
+    Outcome o = await(loop.propose(Command.register(now()).encode(), trace(ex)));
     if (o instanceof Outcome.Applied a) {
       return Response.json(201, Map.of("client_id", Result.decode(a.result()).version()));
     }
@@ -1236,6 +1258,11 @@ public final class HttpApi implements AutoCloseable {
 
   private long now() {
     return opts.clock().millis();
+  }
+
+  /** The request's trace, if it is traced. */
+  private static Optional<Trace> trace(HttpExchange ex) {
+    return ex.getAttribute(TRACE) instanceof Trace t ? Optional.of(t) : Optional.empty();
   }
 
   /**

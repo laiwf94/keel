@@ -77,6 +77,7 @@ public final class RaftNode {
   private final RaftOptions opts;
   private final Storage storage;
   private final Random random;
+  private Observer observer = Observer.NONE;
   private final RaftLog log;
 
   private long term;
@@ -200,6 +201,26 @@ public final class RaftNode {
     this.latestSnapshot = st.snapshot().orElse(null);
     this.toRestore = latestSnapshot;
     resetElectionTimer();
+  }
+
+  /**
+   * Told, on the caller's thread and while the node is in the middle of {@link #step} or {@link
+   * #markDurable}, when replication makes progress, so a driver can follow single entries through
+   * it. It must not call back into the node. Every method does nothing unless overridden.
+   */
+  public interface Observer {
+    Observer NONE = new Observer() {};
+
+    /** On a leader: {@code follower} now holds every entry up to {@code match}. */
+    default void matched(String follower, long match) {}
+
+    /** On a leader: the commit index rose to {@code index}, now stored on a quorum. */
+    default void committed(long index) {}
+  }
+
+  /** Sets who is told about replication progress; {@link Observer#NONE} by default. */
+  public void observe(Observer o) {
+    this.observer = o;
   }
 
   public String id() {
@@ -896,7 +917,10 @@ public final class RaftNode {
       advanceReads();
     }
     if (ar.success()) {
-      pr.match = Math.max(pr.match, ar.matchIndex());
+      if (ar.matchIndex() > pr.match) {
+        pr.match = ar.matchIndex();
+        observer.matched(ar.from(), pr.match);
+      }
       pr.paused = false;
       if (pr.state == Progress.State.PROBE) {
         pr.state = Progress.State.REPLICATE;
@@ -954,6 +978,7 @@ public final class RaftNode {
   }
 
   private void onCommitAdvanced() {
+    observer.committed(commitIndex);
     if (commitIndex >= termStartIndex && !readsAwaitingTermCommit.isEmpty()) {
       List<PendingRead> waiting = List.copyOf(readsAwaitingTermCommit);
       readsAwaitingTermCommit.clear();
@@ -1229,7 +1254,10 @@ public final class RaftNode {
       }
       return;
     }
-    pr.match = Math.max(pr.match, sr.matchIndex());
+    if (sr.matchIndex() > pr.match) {
+      pr.match = sr.matchIndex();
+      observer.matched(sr.from(), pr.match);
+    }
     pr.next = pr.match + 1;
     pr.state = Progress.State.PROBE;
     endTransfer(pr);
