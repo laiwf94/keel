@@ -18,6 +18,7 @@ import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.replica.Outcome;
 import io.github.laiwf94.keel.replica.Trace;
 import io.github.laiwf94.keel.storage.Backup;
+import io.github.laiwf94.keel.storage.DiskWatermark;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -83,6 +84,10 @@ import java.util.regex.Pattern;
  * RateLimiter}), and one over either limit is answered with 429, {@code Retry-After} in seconds and
  * {@code Keel-Retry-After-Ms}, before anything else is read or proposed.
  *
+ * <p>With {@link Options#disk()} enabled, a put, or a transaction with a put, is answered with 507
+ * and nothing is proposed while this node's data volume is above its high disk mark (see {@link
+ * DiskWatermark}). Deletes, sessions and reads are still taken, so space can be freed.
+ *
  * <p>Every request has an id: the client's {@code X-Request-Id} if it is 1 to 64 letters, digits,
  * dots, dashes or underscores, or a new UUID, sent back in the response. At debug level, and at
  * info level for a request that carries {@code Keel-Trace: true}, the id is logged at every stage
@@ -96,6 +101,7 @@ public final class HttpApi implements AutoCloseable {
    *
    * @param transferTimeout how long POST /v1/leader waits for the new leader to be known
    * @param rateLimits request rates allowed per client address and per token
+   * @param disk decides when this node's data volume is too full to take new writes
    */
   public record Options(
       Optional<String> clientToken,
@@ -104,8 +110,29 @@ public final class HttpApi implements AutoCloseable {
       Duration transferTimeout,
       Clock clock,
       Duration watchProgress,
-      RateLimiter.Limits rateLimits) {
-    /** Options with no rate limits. */
+      RateLimiter.Limits rateLimits,
+      DiskWatermark disk) {
+    /** Options with no disk watermark. */
+    public Options(
+        Optional<String> clientToken,
+        Optional<String> adminToken,
+        Duration requestTimeout,
+        Duration transferTimeout,
+        Clock clock,
+        Duration watchProgress,
+        RateLimiter.Limits rateLimits) {
+      this(
+          clientToken,
+          adminToken,
+          requestTimeout,
+          transferTimeout,
+          clock,
+          watchProgress,
+          rateLimits,
+          DiskWatermark.off());
+    }
+
+    /** Options with no rate limits and no disk watermark. */
     public Options(
         Optional<String> clientToken,
         Optional<String> adminToken,
@@ -291,6 +318,25 @@ public final class HttpApi implements AutoCloseable {
           "keel_rate_limit_overflow_total",
           "Requests from new clients or tokens counted in the shared bucket of a full table.",
           limiter::overflowed);
+    }
+    DiskWatermark disk = opts.disk();
+    if (disk.enabled()) {
+      metrics.gauge(
+          "keel_storage_disk_above_high_mark",
+          "1 while the data volume is above the high disk mark and new writes are refused, else 0.",
+          () -> disk.state().refusing() ? 1 : 0);
+      metrics.counter(
+          "keel_storage_disk_refused_writes_total",
+          "Writes refused with 507 because the data volume was above the high disk mark.",
+          disk::refused);
+      metrics.gauge(
+          "keel_storage_disk_high_mark_free_bytes",
+          "Bytes left on the data volume below which new writes are refused.",
+          disk::highMarkFreeBytes);
+      metrics.gauge(
+          "keel_storage_disk_low_mark_free_bytes",
+          "Bytes left on the data volume above which refused writes are taken again.",
+          disk::lowMarkFreeBytes);
     }
     this.requests = metrics.counter("keel_http_requests_total", "HTTP requests handled.");
     this.errors = metrics.counter("keel_http_errors_total", "HTTP responses with status 5xx.");
@@ -558,7 +604,7 @@ public final class HttpApi implements AutoCloseable {
     if (path.equals("/readyz")) {
       requireMethod(method, "GET");
       NodeLoop.Readiness r = loop.readiness();
-      return Response.json(r.ready() ? 200 : 503, readinessJson(r));
+      return Response.json(r.ready() ? 200 : 503, readinessJson(r, opts.disk()));
     }
     if (path.equals("/metrics")) {
       requireMethod(method, "GET");
@@ -1143,6 +1189,9 @@ public final class HttpApi implements AutoCloseable {
   private Response put(HttpExchange ex, String key) throws BadRequest {
     long ttlMs = ttl(query(ex));
     byte[] value = readBody(ex, Command.MAX_VALUE_BYTES, "value");
+    if (opts.disk().refuse()) {
+      return insufficientStorage();
+    }
     Session s = session(ex);
     long expected = expectedVersion(ex, true);
     Command c =
@@ -1239,6 +1288,9 @@ public final class HttpApi implements AutoCloseable {
       String at = "deletes[" + i + "]";
       mutations.add(
           Command.Mutation.delete(jsonKey(object(deletes.get(i), at, DELETE_FIELDS), at)));
+    }
+    if (!puts.isEmpty() && opts.disk().refuse()) {
+      return insufficientStorage();
     }
     Command c;
     try {
@@ -1508,6 +1560,14 @@ public final class HttpApi implements AutoCloseable {
     }
   }
 
+  /**
+   * A write refused because this node's data volume is above its high disk mark. Nothing was
+   * proposed, so the write may be sent again under the same session number once space is freed.
+   */
+  private Response insufficientStorage() {
+    return Response.error(507, opts.disk().reason());
+  }
+
   private Response writeOutcome(HttpExchange ex, Outcome o, String versionField) {
     if (!(o instanceof Outcome.Applied a)) {
       return failedWrite(ex, o);
@@ -1725,7 +1785,7 @@ public final class HttpApi implements AutoCloseable {
     return m;
   }
 
-  private static Map<String, Object> readinessJson(NodeLoop.Readiness r) {
+  private static Map<String, Object> readinessJson(NodeLoop.Readiness r, DiskWatermark disk) {
     Map<String, Object> m = new LinkedHashMap<>();
     m.put("ready", r.ready());
     m.put("reasons", r.reasons());
@@ -1750,6 +1810,18 @@ public final class HttpApi implements AutoCloseable {
                   return fm;
                 })
             .toList());
+    if (disk.enabled()) {
+      // A node refusing writes for space still serves reads and deletes, so it stays ready; the
+      // probe says why its writes fail.
+      DiskWatermark.State d = disk.state();
+      Map<String, Object> dm = new LinkedHashMap<>();
+      dm.put("writes_refused", d.refusing());
+      dm.put("usable_bytes", d.usable());
+      dm.put("total_bytes", d.total());
+      dm.put("high_mark", disk.marks().high().toString());
+      dm.put("low_mark", disk.marks().low().toString());
+      m.put("disk", dm);
+    }
     return m;
   }
 

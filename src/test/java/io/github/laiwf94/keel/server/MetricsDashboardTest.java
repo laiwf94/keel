@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.laiwf94.keel.codec.JsonReader;
+import io.github.laiwf94.keel.storage.DiskWatermark;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -127,7 +128,11 @@ class MetricsDashboardTest {
 
   @Test
   void metricsShowAFollowerFallBehindAndCatchUpFromASnapshot() throws Exception {
-    try (LocalCluster c = new LocalCluster(tmp, 3).startAll()) {
+    try (LocalCluster c = new LocalCluster(tmp, 3)) {
+      // Marks that only a volume with no space at all would pass, so the disk watermark's metrics
+      // are served without the test depending on how full the volume is.
+      c.diskMarks = DiskWatermark.Marks.of(DiskWatermark.Mark.free(0), DiskWatermark.Mark.free(1));
+      c.startAll();
       String leader = c.leaderId();
       List<String> followers = new ArrayList<>(c.servers.keySet());
       followers.remove(leader);

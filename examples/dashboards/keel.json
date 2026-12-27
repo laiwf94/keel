@@ -686,7 +686,7 @@
       "type": "timeseries",
       "id": 13,
       "title": "Writes",
-      "description": "Writes proposed, and writes refused because too many were waiting or the queue was full.",
+      "description": "Writes proposed, and writes refused because too many were waiting, the queue was full or the disk was past its high mark.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -745,6 +745,15 @@
           },
           "expr": "sum by (instance) (rate(keel_overloaded_total{job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "queue full {{instance}}"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(keel_storage_disk_refused_writes_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "disk full {{instance}}"
         }
       ]
     },
@@ -1195,7 +1204,7 @@
       "type": "timeseries",
       "id": 23,
       "title": "Disk",
-      "description": "Free space on the data directory's volume, as a share of its size.",
+      "description": "Free space on the data directory's volume, as a share of its size, with the marks where a node stops taking puts (high) and starts again (low). The volume is past its high mark while the line is at 100%.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1236,6 +1245,33 @@
           },
           "expr": "keel_storage_disk_free_bytes{job=~\"$job\"} / keel_storage_disk_total_bytes{job=~\"$job\"}",
           "legendFormat": "free {{instance}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "keel_storage_disk_high_mark_free_bytes{job=~\"$job\"} / keel_storage_disk_total_bytes{job=~\"$job\"}",
+          "legendFormat": "high mark {{instance}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "keel_storage_disk_low_mark_free_bytes{job=~\"$job\"} / keel_storage_disk_total_bytes{job=~\"$job\"}",
+          "legendFormat": "low mark {{instance}}"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "keel_storage_disk_above_high_mark{job=~\"$job\"}",
+          "legendFormat": "past high mark {{instance}}"
         }
       ]
     },

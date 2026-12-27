@@ -21,6 +21,7 @@ import io.github.laiwf94.keel.server.NodeLoop;
 import io.github.laiwf94.keel.server.RateLimiter;
 import io.github.laiwf94.keel.server.Restore;
 import io.github.laiwf94.keel.storage.Backup;
+import io.github.laiwf94.keel.storage.DiskWatermark;
 import io.github.laiwf94.keel.storage.StorageException;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -65,6 +66,9 @@ public final class Main {
                                    (--client-burst, --token-burst: one second's worth by default)
                                    --slow-follower-after 2s: when a leader calls a follower slow
                                    --ready-max-apply-lag 1000: unapplied entries /readyz allows
+                                   --disk-high-mark 95%, --disk-low-mark 90%: refuse puts with
+                                   507 once the data volume is past the high mark, until it is
+                                   under the low one; a share in use or bytes left (2g); off
         put <key> <value>          write a value (--ttl 30s to make it expire)
         get <key>                  read a value (--consistency linearizable|lease|stale)
         delete <key>               delete a key
@@ -420,6 +424,7 @@ public final class Main {
         level,
         KeelServer.Watches.DEFAULTS,
         new RateLimiter.Limits(rate(a, "client"), rate(a, "token")),
+        diskMarks(a),
         join);
   }
 
@@ -463,6 +468,29 @@ public final class Main {
       throw new UsageException("--" + flag + ": endpoints must be all http:// or all https://");
     }
     return out;
+  }
+
+  /**
+   * {@code --disk-high-mark} and {@code --disk-low-mark}: each a share of the volume in use such as
+   * {@code 95%} or space left such as {@code 2g}, 95% and 90% by default. A high mark of {@code
+   * off} takes writes whatever the space left.
+   */
+  static DiskWatermark.Marks diskMarks(Args a) throws UsageException {
+    Optional<String> high = a.get("disk-high-mark");
+    Optional<String> low = a.get("disk-low-mark");
+    if (high.isPresent() && high.get().equalsIgnoreCase("off")) {
+      if (low.isPresent()) {
+        throw new UsageException("--disk-low-mark needs a --disk-high-mark other than off");
+      }
+      return DiskWatermark.Marks.OFF;
+    }
+    try {
+      return DiskWatermark.Marks.of(
+          high.map(DiskWatermark.Mark::parse).orElse(DiskWatermark.Marks.DEFAULTS.high()),
+          low.map(DiskWatermark.Mark::parse).orElse(DiskWatermark.Marks.DEFAULTS.low()));
+    } catch (IllegalArgumentException e) {
+      throw new UsageException("--disk-high-mark, --disk-low-mark: " + e.getMessage());
+    }
   }
 
   /**

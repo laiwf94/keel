@@ -684,9 +684,9 @@ public final class KeelClient implements AutoCloseable {
         backoffMs = Math.min(backoffMs * 2, 500);
         continue;
       }
-      // A definite refusal: 4xx other than the cases above. A 410 after a retry means the
-      // first attempt may have applied before the session expired.
-      throw new KeelException(text.trim(), s, unknown && s == 410);
+      // A definite refusal: 4xx other than the cases above, or 507 from a node whose disk is past
+      // its high mark. A 410 or a 507 after a retry means the first attempt may have applied.
+      throw new KeelException(text.trim(), s, unknown && (s == 410 || s == 507));
     }
     throw new KeelException("gave up: " + lastError, lastStatus, unknown);
   }

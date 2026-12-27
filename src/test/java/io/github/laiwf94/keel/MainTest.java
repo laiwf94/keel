@@ -23,6 +23,7 @@ import io.github.laiwf94.keel.server.NodeLoop;
 import io.github.laiwf94.keel.server.RateLimiter;
 import io.github.laiwf94.keel.server.RestoreTest;
 import io.github.laiwf94.keel.storage.Backup;
+import io.github.laiwf94.keel.storage.DiskWatermark;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -422,6 +423,31 @@ class MainTest {
       Main.UsageException e = assertThrows(Main.UsageException.class, () -> server(boot(bad)));
       assertTrue(
           e.getMessage().contains("-rate") || e.getMessage().contains("-burst"), e.getMessage());
+    }
+  }
+
+  @Test
+  void diskMarkFlags() throws Exception {
+    assertEquals(DiskWatermark.Marks.DEFAULTS, server(boot()).diskMarks());
+    assertEquals(DiskWatermark.Marks.OFF, server(boot("--disk-high-mark", "off")).diskMarks());
+    assertEquals(
+        DiskWatermark.Marks.of(DiskWatermark.Mark.used(98), DiskWatermark.Mark.used(90)),
+        server(boot("--disk-high-mark", "98%")).diskMarks());
+    assertEquals(
+        DiskWatermark.Marks.of(
+            DiskWatermark.Mark.free(1L << 30), DiskWatermark.Mark.free(2L << 30)),
+        server(boot("--disk-high-mark", "1g", "--disk-low-mark", "2GiB")).diskMarks());
+    for (String[] bad :
+        new String[][] {
+          {"--disk-high-mark", "2g"},
+          {"--disk-high-mark", "80%"},
+          {"--disk-high-mark", "nearly full"},
+          {"--disk-high-mark", "0%"},
+          {"--disk-high-mark", "off", "--disk-low-mark", "90%"},
+          {"--disk-high-mark", "2g", "--disk-low-mark", "1g"},
+        }) {
+      Main.UsageException e = assertThrows(Main.UsageException.class, () -> server(boot(bad)));
+      assertTrue(e.getMessage().contains("disk"), e.getMessage());
     }
   }
 

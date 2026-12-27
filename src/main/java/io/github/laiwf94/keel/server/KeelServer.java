@@ -11,6 +11,7 @@ import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
+import io.github.laiwf94.keel.storage.DiskWatermark;
 import io.github.laiwf94.keel.storage.FileStorage;
 import io.github.laiwf94.keel.storage.StorageException;
 import java.io.IOException;
@@ -55,6 +56,8 @@ public final class KeelServer implements AutoCloseable {
    * @param tlsReloadInterval how often the TLS files are checked for changes; zero to check only
    *     when {@link KeelServer#reloadTls()} is called
    * @param rateLimits requests a second allowed per client address and per token on the client API
+   * @param diskMarks how full the data directory's volume may get before new writes are refused
+   *     with 507, and how far it must drain before they are taken again
    * @param join for a node started outside the cluster, how it asks to be let in; empty for a
    *     founding node, or one an operator adds with {@code POST /v1/members}
    */
@@ -82,6 +85,7 @@ public final class KeelServer implements AutoCloseable {
       Log.Level logLevel,
       Watches watches,
       RateLimiter.Limits rateLimits,
+      DiskWatermark.Marks diskMarks,
       Optional<Join> join) {}
 
   /**
@@ -383,7 +387,8 @@ public final class KeelServer implements AutoCloseable {
                   handoffTimeout(c.raft(), c.loop()),
                   Clock.systemUTC(),
                   c.watches().progress(),
-                  c.rateLimits()));
+                  c.rateLimits(),
+                  DiskWatermark.forDirectory(c.dataDir(), c.diskMarks(), log)));
       TtlSweeper sweeper =
           new TtlSweeper(loop, kv, Clock.systemUTC(), TTL_SWEEP_INTERVAL, log, metrics);
       if (storage.tornBytesDropped() > 0) {

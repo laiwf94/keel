@@ -6,6 +6,7 @@ import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
+import io.github.laiwf94.keel.storage.DiskWatermark;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -40,6 +41,7 @@ final class LocalCluster implements AutoCloseable {
   Duration requestTimeout = Duration.ofSeconds(3);
   KeelServer.Watches watches = KeelServer.Watches.DEFAULTS;
   RateLimiter.Limits rateLimits = RateLimiter.Limits.NONE;
+  DiskWatermark.Marks diskMarks = DiskWatermark.Marks.OFF;
   Log.Level logLevel = Log.Level.DEBUG;
 
   /** Per node: the certificate files for mutual TLS between peers; plain TCP for nodes not here. */
@@ -151,6 +153,7 @@ final class LocalCluster implements AutoCloseable {
         logLevel,
         watches,
         rateLimits,
+        diskMarks,
         Optional.ofNullable(joins.get(id)));
   }
 
