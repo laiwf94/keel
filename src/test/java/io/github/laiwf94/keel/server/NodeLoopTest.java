@@ -201,6 +201,9 @@ class NodeLoopTest {
     assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 0, 1, 1));
     assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 1, 0, 1));
     assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 1, 1, 0));
+    assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 1, 1, 1, 0, 1));
+    assertThrows(IllegalArgumentException.class, () -> new NodeLoop.Settings(1, 1, 1, 1, 1, -1));
+    assertEquals(0, new NodeLoop.Settings(1, 1, 1, 1, 1, 0).readyMaxApplyLag());
   }
 
   @Test

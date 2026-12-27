@@ -131,6 +131,7 @@ class RateLimitApiTest {
     assertEquals(404, get("127.0.0.3", token).status());
     for (int i = 0; i < 20; i++) {
       assertEquals(200, send("127.0.0.2", "GET", "/healthz", Optional.empty()).status());
+      assertEquals(200, send("127.0.0.2", "GET", "/readyz", Optional.empty()).status());
       assertEquals(200, send("127.0.0.2", "GET", "/metrics", Optional.empty()).status());
     }
     assertTrue(metric("keel_http_rate_limited_total{scope=\"client\"}") > before);

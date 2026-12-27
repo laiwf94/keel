@@ -63,6 +63,8 @@ public final class Main {
                                    --client-rate N, --token-rate N: requests a second allowed
                                    per client address and per token, 429 beyond them
                                    (--client-burst, --token-burst: one second's worth by default)
+                                   --slow-follower-after 2s: when a leader calls a follower slow
+                                   --ready-max-apply-lag 1000: unapplied entries /readyz allows
         put <key> <value>          write a value (--ttl 30s to make it expire)
         get <key>                  read a value (--consistency linearizable|lease|stale)
         delete <key>               delete a key
@@ -407,7 +409,10 @@ public final class Main {
         a.get("admin-token"),
         raft,
         loopSettings(
-            tickMs, a.integer("max-pending-writes", NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES)),
+            tickMs,
+            a.integer("max-pending-writes", NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES),
+            a.duration("slow-follower-after", NodeLoop.Settings.DEFAULT_SLOW_FOLLOWER_MS + "ms"),
+            a.integer("ready-max-apply-lag", (int) NodeLoop.Settings.DEFAULT_READY_MAX_APPLY_LAG)),
         a.integer("snapshot-every", 10_000),
         a.duration("request-timeout", "5s"),
         a.duration("session-timeout", "10m").toMillis(),
@@ -488,12 +493,20 @@ public final class Main {
     }
   }
 
-  private static NodeLoop.Settings loopSettings(int tickMs, int maxPendingWrites)
+  private static NodeLoop.Settings loopSettings(
+      int tickMs, int maxPendingWrites, Duration slowFollowerAfter, int readyMaxApplyLag)
       throws UsageException {
     if (maxPendingWrites < 1) {
       throw new UsageException("--max-pending-writes must be positive");
     }
-    return new NodeLoop.Settings(tickMs, 100_000, 4096, maxPendingWrites);
+    if (slowFollowerAfter.toMillis() < 1) {
+      throw new UsageException("--slow-follower-after must be at least 1ms");
+    }
+    if (readyMaxApplyLag < 0) {
+      throw new UsageException("--ready-max-apply-lag must not be negative");
+    }
+    return new NodeLoop.Settings(
+        tickMs, 100_000, 4096, maxPendingWrites, slowFollowerAfter.toMillis(), readyMaxApplyLag);
   }
 
   /** {@code --tls-cert}, {@code --tls-key} and {@code --tls-ca}: all three, or none. */

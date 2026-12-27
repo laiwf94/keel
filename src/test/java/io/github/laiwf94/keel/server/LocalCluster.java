@@ -63,6 +63,9 @@ final class LocalCluster implements AutoCloseable {
   /** Writes a node lets wait for an answer before it refuses more with 503. */
   int maxPendingWrites = NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES;
 
+  /** How long a leader lets a follower fall behind before it calls it slow. */
+  long slowFollowerMs = NodeLoop.Settings.DEFAULT_SLOW_FOLLOWER_MS;
+
   // How often nodes check their TLS files for changes.
   Duration tlsReloadInterval = Duration.ofMillis(100);
 
@@ -134,7 +137,13 @@ final class LocalCluster implements AutoCloseable {
         clientToken,
         adminToken,
         RaftOptions.DEFAULTS,
-        new NodeLoop.Settings(10, 10_000, 1024, maxPendingWrites),
+        new NodeLoop.Settings(
+            10,
+            10_000,
+            1024,
+            maxPendingWrites,
+            slowFollowerMs,
+            NodeLoop.Settings.DEFAULT_READY_MAX_APPLY_LAG),
         50,
         requestTimeout,
         60_000,

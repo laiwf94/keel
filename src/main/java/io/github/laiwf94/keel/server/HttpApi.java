@@ -67,16 +67,21 @@ import java.util.regex.Pattern;
  * POST   /v1/join?id=&amp;peer=&amp;client=   adds a server as a learner and answers once it votes
  * POST   /v1/leader[?to=id]  hands leadership to {@code id}, or to the most caught-up voter
  * GET    /v1/backup          streams a backup at a ReadIndex-confirmed index (admin token)
- * GET    /metrics            GET /healthz
+ * GET    /metrics            GET /healthz            GET /readyz
  * </pre>
  *
  * Every input is checked before anything is proposed: key length and characters, value size against
  * Content-Length before the body is read, header formats and tokens.
  *
- * <p>With {@link Options#rateLimits()} set, every request but {@code /healthz} and {@code /metrics}
- * is first charged to its client address and to the token it carries (see {@link RateLimiter}), and
- * one over either limit is answered with 429, {@code Retry-After} in seconds and {@code
- * Keel-Retry-After-Ms}, before anything else is read or proposed.
+ * <p>{@code /healthz} answers 200 while the node's event loop runs. {@code /readyz} answers 200
+ * when the node should be sent client traffic and 503 when not, with a JSON body that gives the
+ * reasons, the node's apply lag and, on a leader, every follower's lag and delay with the slow ones
+ * listed (see {@link NodeLoop#readiness()}). Neither needs a token.
+ *
+ * <p>With {@link Options#rateLimits()} set, every request but the health checks and {@code
+ * /metrics} is first charged to its client address and to the token it carries (see {@link
+ * RateLimiter}), and one over either limit is answered with 429, {@code Retry-After} in seconds and
+ * {@code Keel-Retry-After-Ms}, before anything else is read or proposed.
  *
  * <p>Every request has an id: the client's {@code X-Request-Id} if it is 1 to 64 letters, digits,
  * dots, dashes or underscores, or a new UUID, sent back in the response. At debug level, and at
@@ -438,7 +443,9 @@ public final class HttpApi implements AutoCloseable {
       r = Response.error(500, "internal error");
     }
     r = r.with("X-Request-Id", requestId);
-    if (r.status() >= 500) {
+    // A 503 from /readyz is the answer to the probe, not a failure: a node that is not ready is
+    // probed every few seconds, and counting each as an error would bury the real ones.
+    if (r.status() >= 500 && !ex.getRequestURI().getRawPath().equals("/readyz")) {
       errors.inc();
       log.warn(
           "http",
@@ -481,7 +488,7 @@ public final class HttpApi implements AutoCloseable {
       return null;
     }
     String path = ex.getRequestURI().getRawPath();
-    if (path.equals("/healthz") || path.equals("/metrics")) {
+    if (path.equals("/healthz") || path.equals("/readyz") || path.equals("/metrics")) {
       return null;
     }
     RateLimiter.Decision d = limiter.acquire(ex.getRemoteAddress().getAddress(), tokenKey(ex));
@@ -547,6 +554,11 @@ public final class HttpApi implements AutoCloseable {
       return loop.isRunning()
           ? new Response(200, Map.of(), "text/plain", "ok\n".getBytes(StandardCharsets.UTF_8))
           : Response.error(503, "event loop stopped");
+    }
+    if (path.equals("/readyz")) {
+      requireMethod(method, "GET");
+      NodeLoop.Readiness r = loop.readiness();
+      return Response.json(r.ready() ? 200 : 503, readinessJson(r));
     }
     if (path.equals("/metrics")) {
       requireMethod(method, "GET");
@@ -1710,6 +1722,34 @@ public final class HttpApi implements AutoCloseable {
     m.put("last_index", s.lastIndex());
     m.put("snapshot_index", s.snapshotIndex());
     m.put("members", membersJson());
+    return m;
+  }
+
+  private static Map<String, Object> readinessJson(NodeLoop.Readiness r) {
+    Map<String, Object> m = new LinkedHashMap<>();
+    m.put("ready", r.ready());
+    m.put("reasons", r.reasons());
+    m.put("role", r.role().name().toLowerCase(Locale.ROOT));
+    m.put("leader", r.leader().isEmpty() ? null : r.leader());
+    m.put("apply_lag", r.applyLag());
+    m.put("max_apply_lag", r.maxApplyLag());
+    m.put("slow_follower_ms", r.slowFollowerMs());
+    m.put("slow_followers", r.slowFollowers().stream().map(FollowerTracker.Health::id).toList());
+    m.put(
+        "followers",
+        r.followers().stream()
+            .map(
+                f -> {
+                  Map<String, Object> fm = new LinkedHashMap<>();
+                  fm.put("id", f.id());
+                  fm.put("match_index", f.match());
+                  fm.put("lag", f.lag());
+                  fm.put("delay_ms", f.delayMillis());
+                  fm.put("snapshot", f.snapshot());
+                  fm.put("slow", f.slow());
+                  return fm;
+                })
+            .toList());
     return m;
   }
 

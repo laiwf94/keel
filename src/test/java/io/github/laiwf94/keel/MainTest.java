@@ -581,6 +581,19 @@ class MainTest {
                 new Main.Args(new String[] {"server", "--max-pending-writes", "64"}, 1, env))
             .loop()
             .maxPendingWrites());
+    NodeLoop.Settings ready =
+        Main.serverConfig(
+                new Main.Args(
+                    new String[] {
+                      "server", "--slow-follower-after", "750ms", "--ready-max-apply-lag", "0"
+                    },
+                    1,
+                    env))
+            .loop();
+    assertEquals(750, ready.slowFollowerMs());
+    assertEquals(0, ready.readyMaxApplyLag());
+    assertEquals(NodeLoop.Settings.DEFAULT_SLOW_FOLLOWER_MS, c.loop().slowFollowerMs());
+    assertEquals(NodeLoop.Settings.DEFAULT_READY_MAX_APPLY_LAG, c.loop().readyMaxApplyLag());
 
     Path secretFile = tmp.resolve("secret");
     Files.writeString(secretFile, "from a file, long enough\n");
@@ -714,6 +727,10 @@ class MainTest {
           {"--election-ticks", "1"},
           {"--tick-ms", "0"},
           {"--max-pending-writes", "0"},
+          {"--slow-follower-after", "0s"},
+          {"--slow-follower-after", "soon"},
+          {"--ready-max-apply-lag", "-1"},
+          {"--ready-max-apply-lag", "lots"},
           {"--log-level", "loud"},
           {"--peer-bind", "x"},
           {"--tls-cert", "n1.crt"},

@@ -25,11 +25,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -58,18 +60,77 @@ public final class NodeLoop implements AutoCloseable {
    * @param maxBatch the most tasks run per round
    * @param maxPendingWrites writes proposed on this node and not yet answered, beyond which a new
    *     write is refused at once rather than queued
+   * @param slowFollowerMs how long, on a leader, a follower may stay short of an index it was asked
+   *     to reach before it counts as slow (see {@link FollowerTracker})
+   * @param readyMaxApplyLag committed entries a node may have left to apply and still be ready
    */
-  public record Settings(int tickMs, int inboxCapacity, int maxBatch, int maxPendingWrites) {
+  public record Settings(
+      int tickMs,
+      int inboxCapacity,
+      int maxBatch,
+      int maxPendingWrites,
+      long slowFollowerMs,
+      long readyMaxApplyLag) {
     /** Writes waiting to commit, by default, before new ones are refused. */
     public static final int DEFAULT_MAX_PENDING_WRITES = 8192;
+
+    /** How long a follower may fall behind, by default, before it counts as slow. */
+    public static final long DEFAULT_SLOW_FOLLOWER_MS = 2000;
+
+    /** Committed entries a node may have left to apply, by default, and still be ready. */
+    public static final long DEFAULT_READY_MAX_APPLY_LAG = 1000;
 
     public static final Settings DEFAULTS =
         new Settings(25, 100_000, 4096, DEFAULT_MAX_PENDING_WRITES);
 
     public Settings {
-      if (tickMs < 1 || inboxCapacity < 1 || maxBatch < 1 || maxPendingWrites < 1) {
+      if (tickMs < 1
+          || inboxCapacity < 1
+          || maxBatch < 1
+          || maxPendingWrites < 1
+          || slowFollowerMs < 1) {
         throw new IllegalArgumentException("loop settings must be positive");
       }
+      if (readyMaxApplyLag < 0) {
+        throw new IllegalArgumentException("the readiness apply lag must not be negative");
+      }
+    }
+
+    /** Settings with the default slow follower threshold and readiness apply lag. */
+    public Settings(int tickMs, int inboxCapacity, int maxBatch, int maxPendingWrites) {
+      this(
+          tickMs,
+          inboxCapacity,
+          maxBatch,
+          maxPendingWrites,
+          DEFAULT_SLOW_FOLLOWER_MS,
+          DEFAULT_READY_MAX_APPLY_LAG);
+    }
+  }
+
+  /**
+   * Whether a node should be sent client traffic, and why not.
+   *
+   * @param reasons why the node is not ready; empty when it is
+   * @param leader the leader this node knows of; empty when it knows none
+   * @param applyLag committed entries this node has not applied yet
+   * @param followers on a leader, every follower with its lag and delay; empty elsewhere
+   */
+  public record Readiness(
+      List<String> reasons,
+      RaftNode.Role role,
+      String leader,
+      long applyLag,
+      long maxApplyLag,
+      long slowFollowerMs,
+      List<FollowerTracker.Health> followers) {
+    public boolean ready() {
+      return reasons.isEmpty();
+    }
+
+    /** The followers past the slow threshold, in the order the leader lists them. */
+    public List<FollowerTracker.Health> slowFollowers() {
+      return followers.stream().filter(FollowerTracker.Health::slow).toList();
     }
   }
 
@@ -123,6 +184,10 @@ public final class NodeLoop implements AutoCloseable {
   private final List<CompletableFuture<Outcome>> doneFutures = new ArrayList<>();
   private final List<Outcome> doneOutcomes = new ArrayList<>();
   private volatile NodeStatus status;
+  // What the leader knows of its followers' delays, published with each status. The tracker is
+  // touched only on the loop thread.
+  private final FollowerTracker followerTracker;
+  private volatile List<FollowerTracker.Health> followerHealth = List.of();
   private volatile boolean running = true;
 
   public NodeLoop(
@@ -143,6 +208,7 @@ public final class NodeLoop implements AutoCloseable {
     this.log = log;
     this.onFatal = onFatal;
     this.inbox = new ArrayBlockingQueue<>(settings.inboxCapacity());
+    this.followerTracker = new FollowerTracker(settings.slowFollowerMs());
     this.snapshotChunksSent =
         metrics.counter(
             "keel_snapshot_chunks_sent_total", "InstallSnapshot chunks sent to followers.");
@@ -246,6 +312,22 @@ public final class NodeLoop implements AutoCloseable {
         "keel_replication_followers_snapshotting",
         "On a leader, followers so far behind that they are being sent a snapshot.",
         () -> status.followers().stream().filter(RaftNode.FollowerState::snapshot).count());
+    metrics.gauges(
+        "keel_replication_follower_delay_seconds",
+        "On a leader, how long each follower has been short of an index it was asked to reach.",
+        "follower",
+        () -> {
+          Map<String, Double> m = new HashMap<>();
+          for (FollowerTracker.Health h : followerHealth) {
+            m.put(h.id(), h.delayMillis() / 1000.0);
+          }
+          return m;
+        });
+    metrics.gauge(
+        "keel_replication_slow_followers",
+        "On a leader, followers whose delay is past the slow follower threshold.",
+        () -> followerHealth.stream().filter(FollowerTracker.Health::slow).count());
+    metrics.gauge("keel_ready", "1 if GET /readyz answers 200.", () -> readiness().ready() ? 1 : 0);
     metrics.gauge("keel_inbox_depth", "Tasks waiting for the event loop.", inbox::size);
     metrics.gauge(
         "keel_pending_writes",
@@ -842,7 +924,27 @@ public final class NodeLoop implements AutoCloseable {
             node.config(),
             node.configIndex(),
             node.followers());
+    List<FollowerTracker.Change> changes =
+        followerTracker.update(System.nanoTime(), next.lastIndex(), next.followers());
+    followerHealth = followerTracker.health();
     status = next;
+    for (FollowerTracker.Change c : changes) {
+      FollowerTracker.Health h = c.follower();
+      if (c.slow()) {
+        log.warn(
+            "slow_follower",
+            "follower",
+            h.id(),
+            "lag",
+            h.lag(),
+            "delay_ms",
+            h.delayMillis(),
+            "snapshot",
+            h.snapshot());
+      } else {
+        log.info("follower_caught_up", "follower", h.id(), "lag", h.lag());
+      }
+    }
     if (prev == null) {
       log.info(
           "started",
@@ -882,6 +984,67 @@ public final class NodeLoop implements AutoCloseable {
 
   public boolean isRunning() {
     return running && thread.isAlive();
+  }
+
+  /**
+   * Whether this node is ready for client traffic. It is when its event loop runs, it knows a
+   * leader, it has applied all but {@link Settings#readyMaxApplyLag()} of the entries it knows are
+   * committed, and, when it leads, enough of its voters keep up to commit without waiting on a slow
+   * one. A leader with slow followers that still has such a quorum stays ready: it commits with the
+   * others, and clients sent elsewhere would only be redirected back to it. Its slow followers are
+   * reported either way.
+   */
+  public Readiness readiness() {
+    return assess(status, followerHealth, isRunning(), settings);
+  }
+
+  /** The readiness of a node in state {@code s} whose leader sees {@code followers} so. */
+  static Readiness assess(
+      NodeStatus s, List<FollowerTracker.Health> followers, boolean running, Settings settings) {
+    long applyLag = Math.max(0, s.commitIndex() - s.appliedIndex());
+    List<String> reasons = new ArrayList<>(0);
+    if (!running) {
+      reasons.add("event loop stopped");
+    }
+    if (s.leader().isEmpty()) {
+      reasons.add("no leader known");
+    }
+    if (applyLag > settings.readyMaxApplyLag()) {
+      reasons.add(
+          "applied index "
+              + s.appliedIndex()
+              + " is "
+              + applyLag
+              + " entries behind commit index "
+              + s.commitIndex());
+    }
+    if (isLeader(s) && !followers.isEmpty()) {
+      Set<String> keepingUp = new HashSet<>();
+      keepingUp.add(s.id());
+      for (FollowerTracker.Health h : followers) {
+        if (!h.slow()) {
+          keepingUp.add(h.id());
+        }
+      }
+      keepingUp.retainAll(s.config().voterIds());
+      if (!s.config().hasQuorum(keepingUp)) {
+        reasons.add(
+            "only "
+                + keepingUp.size()
+                + " of "
+                + s.config().voterIds().size()
+                + " voters keep up, fewer than a quorum of "
+                + s.config().quorum());
+      }
+    }
+    return new Readiness(
+        List.copyOf(reasons),
+        s.role(),
+        s.leader(),
+        applyLag,
+        settings.readyMaxApplyLag(),
+        settings.slowFollowerMs(),
+        followers);
   }
 
   public Optional<Member> member(String memberId) {
