@@ -44,6 +44,10 @@ class FollowerTrackerTest {
     assertEquals(List.of(), t.update(110 * MS, 52, List.of(f("n2", 52), f("n3", 50))));
     assertEquals(100, t.health().get(1).delayMillis());
     assertFalse(t.health().get(1).slow(), "exactly at the threshold is not past it");
+    // Part of a millisecond past it is still reported as 100 ms, and so is not past it either.
+    assertEquals(List.of(), t.update(110 * MS + MS / 2, 52, List.of(f("n2", 52), f("n3", 50))));
+    assertEquals(100, t.health().get(1).delayMillis());
+    assertFalse(t.health().get(1).slow(), "a slow follower must show a delay past the threshold");
 
     List<FollowerTracker.Change> changes =
         t.update(111 * MS, 52, List.of(f("n2", 52), f("n3", 50)));

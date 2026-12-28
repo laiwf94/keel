@@ -50,7 +50,7 @@ final class FollowerTracker {
     boolean slow;
   }
 
-  private final long thresholdNanos;
+  private final long thresholdMillis;
   private final Map<String, Target> targets = new HashMap<>();
   private List<Health> health = List.of();
 
@@ -62,7 +62,7 @@ final class FollowerTracker {
     if (thresholdMillis < 1) {
       throw new IllegalArgumentException("the slow follower threshold must be positive");
     }
-    this.thresholdNanos = thresholdMillis * 1_000_000L;
+    this.thresholdMillis = thresholdMillis;
   }
 
   /**
@@ -87,16 +87,13 @@ final class FollowerTracker {
         t.index = f.match() >= lastIndex ? 0 : lastIndex;
         t.sinceNanos = nowNanos;
       }
-      long delay = t.index == 0 ? 0 : Math.max(0, nowNanos - t.sinceNanos);
-      boolean slow = delay > thresholdNanos;
+      long delay = t.index == 0 ? 0 : Math.max(0, nowNanos - t.sinceNanos) / 1_000_000L;
+      // Decided on the whole milliseconds reported, so a follower reported slow always shows a
+      // delay past the threshold, never one equal to it.
+      boolean slow = delay > thresholdMillis;
       Health h =
           new Health(
-              f.id(),
-              f.match(),
-              Math.max(0, lastIndex - f.match()),
-              delay / 1_000_000L,
-              f.snapshot(),
-              slow);
+              f.id(), f.match(), Math.max(0, lastIndex - f.match()), delay, f.snapshot(), slow);
       if (slow != t.slow) {
         t.slow = slow;
         changes.add(new Change(h, slow));
