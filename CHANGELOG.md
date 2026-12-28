@@ -4,6 +4,22 @@ All notable changes to keel. Dates are when the work landed on main.
 
 ## Unreleased
 
+### Week 7 (2026-12-14 to 2026-12-20, finished 2026-12-28): metrics, request tracing, per-client rate limits, readiness and disk watermarks
+
+Added
+- `/metrics` covers replication (each follower's match index and lag, the largest lag, followers being sent a snapshot), commit latency from append to quorum, apply lag, leader changes, storage (appends, fsyncs, log segments and bytes, compaction, free and total disk), snapshots taken, restored, sent and received, and reads by consistency. `examples/dashboards/keel.json` is a Grafana dashboard for all of it.
+- A request id from `X-Request-Id`, or a new one, travels from HTTP through propose, persist, each follower's acknowledgement, commit and apply. At debug level, or for a request sent with `Keel-Trace: true`, each stage is logged as a `span` line with the microseconds since the request arrived. The id is never written to the Raft log.
+- `--client-rate` and `--token-rate` limit requests per client address (IPv6 by its /64) and per token with GCRA, one number per key and a bounded table. A request over a limit gets 429 with `Retry-After` and `Keel-Retry-After-Ms` before anything is read or proposed. The Java client waits as asked and retries on the same node.
+- `GET /readyz` reports whether the node knows a leader, how far its applied index trails the commit index, and, on the leader, which followers are slow. A follower is slow when it has not caught up with the log for `--slow-follower-after`, measured by time, not entries. The leader logs `slow_follower` and `follower_caught_up` when one changes.
+- `--disk-high-mark` and `--disk-low-mark` (95% and 90% in use by default, or an amount left such as `2g`) make a node answer puts with 507 once its data volume passes the high mark, and take them again below the low mark. Deletes, reads, sessions, snapshots and compaction carry on, so space can be freed while the node stays up.
+- `OverloadProcessTest`: overload, a follower stopped with SIGSTOP and a full disk on three node processes. It checks that what clients get matches what `/metrics`, `/readyz` and the logs report.
+- `NoisyNeighbourEndToEndTest`: a client offering 20 times its rate gets that rate, while four other clients keep every put and their p99 (4 to 5 ms alone, 8 to 13 ms beside it on a 4-core machine). A Java client writing while the disk fills gets a definite 507 for each refused put. The node keeps its term, and every acknowledged write, and none of the refused ones, is on every node afterwards, a restarted follower included.
+
+Fixed
+- A request's trace was kept in exchange attributes, which the JDK server shares across requests, so traces leaked between requests under load (#99).
+- `/readyz` could call a follower slow while the delay it reported equalled the threshold (#100).
+- A 429, 507 or 503 to a request with a body over 64 KiB was lost: the connection closed with the body unread, and the reset threw away the response. The rest of the body is now read and discarded before the node answers (#101).
+
 ### Week 6 (2026-12-07 to 2026-12-13, finished 2026-12-25): online backups, restore, bootstrap with join, and an admin command line
 
 Added
