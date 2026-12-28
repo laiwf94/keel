@@ -177,4 +177,35 @@ class RequestTraceTest {
       assertEquals(List.of(), lines(c, "trace-quiet"));
     }
   }
+
+  @Test
+  void aTraceIsNotCarriedOverToTheNextRequest() throws Exception {
+    LocalCluster c = new LocalCluster(tmp, 3);
+    c.logLevel = Log.Level.INFO;
+    try (c) {
+      c.startAll();
+      String leader = c.leaderId();
+      HttpResponse<String> loud = put(c, leader, "first", "trace-first", true);
+      assertEquals(200, loud.statusCode(), loud.body());
+      long version = Long.parseLong(loud.body().replaceAll("\\D", ""));
+      for (int i = 0; i < 5; i++) {
+        assertEquals(200, put(c, leader, "after" + i, "trace-after-" + i, false).statusCode());
+      }
+      List<Map<String, Object>> lines = awaitBothFollowers(c, "trace-first");
+      List<String> stages = stages(lines);
+      stages.removeIf("replicate"::equals);
+      assertEquals(
+          List.of("propose", "persist", "commit", "apply", "done", "http"),
+          stages,
+          "the untraced puts that followed were logged under trace-first: " + lines);
+      for (Map<String, Object> m : lines) {
+        if (m.containsKey("index")) {
+          assertEquals(version, number(m, "index"), m.toString());
+        }
+      }
+      for (int i = 0; i < 5; i++) {
+        assertEquals(List.of(), lines(c, "trace-after-" + i));
+      }
+    }
+  }
 }

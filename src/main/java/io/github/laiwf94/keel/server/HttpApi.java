@@ -43,6 +43,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -247,9 +248,6 @@ public final class HttpApi implements AutoCloseable {
 
   private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
 
-  /** The exchange attribute that holds a request's trace, when it is traced. */
-  private static final String TRACE = "keel.trace";
-
   private static final Pattern VERSION = Pattern.compile("\"?(\\d{1,18})\"?");
 
   private final NodeLoop loop;
@@ -263,6 +261,9 @@ public final class HttpApi implements AutoCloseable {
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final byte[] clientTokenHash;
   private final byte[] adminTokenHash;
+  // The trace of each traced request in progress. Not an exchange attribute: the JDK server keeps
+  // those in the context, so every request on the context would share one value (#99).
+  private final Map<HttpExchange, Trace> traces = new ConcurrentHashMap<>();
   private final RateLimiter limiter;
   private final Metrics.CounterFamily rateLimited;
   private final Metrics.Counter requests;
@@ -449,6 +450,14 @@ public final class HttpApi implements AutoCloseable {
   }
 
   private void handle(HttpExchange ex) {
+    try {
+      serve(ex);
+    } finally {
+      traces.remove(ex);
+    }
+  }
+
+  private void serve(HttpExchange ex) {
     long start = System.nanoTime();
     requests.inc();
     String requestId = ex.getRequestHeaders().getFirst("X-Request-Id");
@@ -459,7 +468,7 @@ public final class HttpApi implements AutoCloseable {
     ex.getResponseHeaders().set("X-Request-Id", requestId);
     boolean forced = "true".equals(ex.getRequestHeaders().getFirst("Keel-Trace"));
     if (forced || log.enabled(Log.Level.DEBUG)) {
-      ex.setAttribute(TRACE, new Trace(requestId, start, forced));
+      traces.put(ex, new Trace(requestId, start, forced));
     }
     Log.Level done = forced ? Log.Level.INFO : Log.Level.DEBUG;
     Response r;
@@ -1425,8 +1434,8 @@ public final class HttpApi implements AutoCloseable {
   }
 
   /** The request's trace, if it is traced. */
-  private static Optional<Trace> trace(HttpExchange ex) {
-    return ex.getAttribute(TRACE) instanceof Trace t ? Optional.of(t) : Optional.empty();
+  private Optional<Trace> trace(HttpExchange ex) {
+    return Optional.ofNullable(traces.get(ex));
   }
 
   /**
