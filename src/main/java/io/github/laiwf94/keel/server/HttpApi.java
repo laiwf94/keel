@@ -231,6 +231,9 @@ public final class HttpApi implements AutoCloseable {
    */
   static final int MAX_TXN_BODY_BYTES = 5 << 20;
 
+  /** The most of an unread request body thrown away so that its response is not reset. */
+  static final long DRAIN_BYTES = 4L * MAX_TXN_BODY_BYTES;
+
   /** A transaction body nests an object, its arrays and their objects: three levels. */
   private static final int TXN_JSON_DEPTH = 3;
 
@@ -583,6 +586,12 @@ public final class HttpApi implements AutoCloseable {
   }
 
   private static void send(HttpExchange ex, Response r) {
+    // A request refused before its body was read, such as a 429, a 507 or a shed write, may leave
+    // most of the body unread. The JDK server drains only 64 KiB of it when the exchange closes and
+    // then closes the connection, which resets it with the response unread by the client. So the
+    // rest is read and thrown away first, up to the most any endpoint takes; a body larger than
+    // that has already been answered 413 by readBody, which drains it the same way.
+    discard(ex, DRAIN_BYTES);
     try (ex) {
       Headers h = ex.getResponseHeaders();
       h.set("Content-Type", r.contentType());
@@ -1551,7 +1560,7 @@ public final class HttpApi implements AutoCloseable {
         left -= r;
       }
     } catch (IOException e) {
-      // The client gave up; the 413 is moot.
+      // The client gave up, or the body was read and closed already.
     }
   }
 

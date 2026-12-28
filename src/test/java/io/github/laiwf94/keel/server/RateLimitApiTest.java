@@ -6,9 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.laiwf94.keel.client.KeelClient;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -209,6 +213,43 @@ class RateLimitApiTest {
           "v24",
           new String(
               client.get("paced-24", "stale").orElseThrow().value(), StandardCharsets.UTF_8));
+    }
+  }
+
+  /**
+   * A limited request whose body is larger than the JDK server drains on its own (64 KiB) still
+   * gets its 429. The node refuses it before reading the body; unless the rest of the body is read
+   * and thrown away before the connection closes, the close resets it and the client sees the
+   * connection drop instead of the 429 (#101).
+   */
+  @Test
+  void aLimitedPutWithALargeBodyGetsIts429() throws Exception {
+    byte[] value = new byte[256 << 10];
+    URI base = URI.create("http://127.0.0.1:" + cluster.ports.get(node)[1]);
+    try (HttpClient http =
+        HttpClient.newBuilder()
+            .localAddress(InetAddress.getByName("127.0.0.7"))
+            .version(HttpClient.Version.HTTP_1_1)
+            .build()) {
+      int limited = 0;
+      for (int i = 0; i < 40; i++) {
+        HttpResponse<String> r =
+            http.send(
+                HttpRequest.newBuilder(base.resolve("/v1/kv/large-" + i))
+                    .header("Authorization", "Bearer client-token")
+                    .timeout(Duration.ofSeconds(10))
+                    .PUT(HttpRequest.BodyPublishers.ofByteArray(value))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString());
+        if (r.statusCode() == 429) {
+          limited++;
+          assertTrue(r.body().contains("rate limit exceeded"), r.body());
+          assertTrue(r.headers().firstValue("Keel-Retry-After-Ms").isPresent());
+        } else {
+          assertEquals(200, r.statusCode(), r.body());
+        }
+      }
+      assertTrue(limited >= 20, limited + " of 40 large puts at full speed limited");
     }
   }
 }
