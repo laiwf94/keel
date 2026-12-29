@@ -78,10 +78,7 @@ final class SnapshotFile {
       if (head.getInt() != MAGIC) {
         throw corrupt(p, "bad magic");
       }
-      int version = head.getInt();
-      if (version != VERSION) {
-        throw corrupt(p, "unsupported version " + version);
-      }
+      DiskFormat.checkVersion(p, "snapshot", head.getInt(), VERSION);
       byte[] trailer = readFully(ch, size - TRAILER, TRAILER);
       ByteBuffer t = ByteBuffer.wrap(trailer);
       if (crc(trailer, 0, TRAILER - 4) != t.getInt(TRAILER - 4)) {

@@ -33,10 +33,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * Durable storage in one directory.
  *
  * <ul>
- *   <li>{@code state} holds the term, the vote and the id of the cluster the directory belongs to.
- *       It is replaced atomically: write a temporary file, fsync it, rename it over the old one,
- *       fsync the directory. A state file from before cluster ids has none, and the directory is
- *       unbound until {@link #bindCluster} is called.
+ *   <li>{@code state} holds a magic number and format version, then a checksummed record of the
+ *       term, the vote and the id of the cluster the directory belongs to. It is replaced
+ *       atomically: write a temporary file, fsync it, rename it over the old one, fsync the
+ *       directory. A state file from before it had a version is rewritten with one on open. A state
+ *       file from before cluster ids has none, and the directory is unbound until {@link
+ *       #bindCluster} is called.
  *   <li>{@code snapshot} holds the latest snapshot in the streamed layout of {@link SnapshotFile}.
  *       A new snapshot is written a block at a time to {@code snapshot.N.tmp}, fsynced, and renamed
  *       over it, followed by a directory fsync, so neither writing nor installing one needs the
@@ -60,11 +62,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>A directory written before the log was segmented has a single {@code log} file of the same
  * records; it is read with the same rules and moved into segments on first open. A snapshot file
  * written before snapshots were streamed is one checksummed record; it is read and rewritten in the
- * streamed layout on first open.
+ * streamed layout on first open. {@link DiskFormat} lists the format versions of every file.
  */
 public final class FileStorage implements Storage, AutoCloseable {
   private static final int HEADER = SegmentedLog.RECORD_HEADER;
   private static final int MAX_STATE = 1024;
+  private static final int STATE_HEAD = 8;
 
   private final Path dir;
   private final Path wal;
@@ -266,23 +269,45 @@ public final class FileStorage implements Storage, AutoCloseable {
     return true;
   }
 
+  /**
+   * Reads the state file. One in version 0, the bare record from before the file had a version, is
+   * rewritten in the current version before the node starts.
+   */
   private HardState readState() throws IOException {
     Path p = dir.resolve("state");
     if (!Files.exists(p)) {
       return HardState.INITIAL;
     }
-    byte[] payload = readChecked(p, MAX_STATE);
+    long size = Files.size(p);
+    if (size > STATE_HEAD + HEADER + MAX_STATE) {
+      throw new StorageException(p + " has an impossible size " + size);
+    }
+    byte[] all = Files.readAllBytes(p);
+    boolean versioned = all.length >= 4 && ByteBuffer.wrap(all).getInt(0) == DiskFormat.STATE_MAGIC;
+    int from = 0;
+    if (versioned) {
+      if (all.length < STATE_HEAD) {
+        throw new StorageException(p + " is truncated");
+      }
+      DiskFormat.checkVersion(p, "state", ByteBuffer.wrap(all).getInt(4), DiskFormat.STATE_VERSION);
+      from = STATE_HEAD;
+    }
+    byte[] payload = checkRecord(p, all, from);
+    HardState hs;
     try {
       ByteReader r = new ByteReader(payload);
-      HardState hs = new HardState(r.readNonNegativeLong(), r.readString(64));
+      hs = new HardState(r.readNonNegativeLong(), r.readString(64));
       if (r.remaining() > 0) {
         clusterId = r.readString(64);
       }
       r.expectEnd();
-      return hs;
     } catch (CodecException | IllegalArgumentException e) {
       throw new StorageException(p + " is corrupt: " + e.getMessage(), e);
     }
+    if (!versioned) {
+      writeState(hs, null);
+    }
+    return hs;
   }
 
   /** Deletes temporary snapshot files a crash left behind; none of them was ever installed. */
@@ -323,17 +348,24 @@ public final class FileStorage implements Storage, AutoCloseable {
     return Optional.of(install(legacy));
   }
 
-  /** Reads a file written by {@link #replaceAtomically}, checking its size before reading it. */
+  /** Reads a file that is one checksummed record, checking its size before reading it. */
   private static byte[] readChecked(Path p, int max) throws IOException {
     long size = Files.size(p);
     if (size < HEADER || size > (long) max + HEADER) {
       throw new StorageException(p + " has an impossible size " + size);
     }
-    byte[] all = Files.readAllBytes(p);
-    ByteBuffer b = ByteBuffer.wrap(all);
+    return checkRecord(p, Files.readAllBytes(p), 0);
+  }
+
+  /** The payload of the checksummed record that fills {@code all} from {@code from} on. */
+  private static byte[] checkRecord(Path p, byte[] all, int from) {
+    if (all.length - from < HEADER) {
+      throw new StorageException(p + " is truncated");
+    }
+    ByteBuffer b = ByteBuffer.wrap(all, from, all.length - from);
     int len = b.getInt();
     int crc = b.getInt();
-    if (len != all.length - HEADER) {
+    if (len != all.length - from - HEADER) {
       throw new StorageException(p + " is truncated");
     }
     byte[] payload = new byte[len];
@@ -344,7 +376,8 @@ public final class FileStorage implements Storage, AutoCloseable {
     return payload;
   }
 
-  private void replaceAtomically(String name, byte[] payload) throws IOException {
+  /** Replaces the file {@code name} with {@code head} followed by a record of {@code payload}. */
+  private void replaceAtomically(String name, byte[] head, byte[] payload) throws IOException {
     Path tmp = dir.resolve(name + ".tmp");
     try (FileChannel ch =
         FileChannel.open(
@@ -352,7 +385,8 @@ public final class FileStorage implements Storage, AutoCloseable {
             StandardOpenOption.CREATE,
             StandardOpenOption.WRITE,
             StandardOpenOption.TRUNCATE_EXISTING)) {
-      ByteBuffer b = ByteBuffer.wrap(SegmentedLog.record(payload));
+      byte[] record = SegmentedLog.record(payload);
+      ByteBuffer b = ByteBuffer.allocate(head.length + record.length).put(head).put(record).flip();
       while (b.hasRemaining()) {
         ch.write(b);
       }
@@ -577,7 +611,12 @@ public final class FileStorage implements Storage, AutoCloseable {
       String cluster = clusterOrNull == null ? clusterId : clusterOrNull;
       ByteWriter w = new ByteWriter(160);
       w.writeLong(hs.term()).writeString(hs.votedFor()).writeString(cluster);
-      replaceAtomically("state", w.toByteArray());
+      byte[] head =
+          ByteBuffer.allocate(STATE_HEAD)
+              .putInt(DiskFormat.STATE_MAGIC)
+              .putInt(DiskFormat.STATE_VERSION)
+              .array();
+      replaceAtomically("state", head, w.toByteArray());
       savedState = hs;
       clusterId = cluster;
     } finally {

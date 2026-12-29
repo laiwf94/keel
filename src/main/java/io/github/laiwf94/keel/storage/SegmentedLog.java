@@ -201,7 +201,7 @@ final class SegmentedLog implements AutoCloseable {
     long validEnd;
     try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ)) {
       size = ch.size();
-      if (!headerValid(ch, size, first)) {
+      if (!headerValid(p, ch, size, first)) {
         // A segment's header is forced before any record is written to it, so a bad header is
         // a torn creation only in the last segment and only with no valid record after it.
         if (!last) {
@@ -234,16 +234,22 @@ final class SegmentedLog implements AutoCloseable {
     segments.add(seg);
   }
 
-  private static boolean headerValid(FileChannel ch, long size, long first) throws IOException {
+  /**
+   * Whether the segment's header is intact and names {@code first}. A header that is intact but in
+   * a format version this release does not read stops the node, whichever segment it is in.
+   */
+  private static boolean headerValid(Path p, FileChannel ch, long size, long first)
+      throws IOException {
     if (size < SEGMENT_HEADER) {
       return false;
     }
     ByteBuffer h = ByteBuffer.allocate(SEGMENT_HEADER);
     readFully(ch, h, 0);
-    return h.getInt(0) == MAGIC
-        && h.getInt(4) == VERSION
-        && h.getLong(8) == first
-        && h.getInt(16) == crc32c(h.array(), 0, 16);
+    if (h.getInt(0) != MAGIC || h.getInt(16) != crc32c(h.array(), 0, 16)) {
+      return false;
+    }
+    DiskFormat.checkVersion(p, "log segment", h.getInt(4), VERSION);
+    return h.getLong(8) == first;
   }
 
   static byte[] header(long first) {

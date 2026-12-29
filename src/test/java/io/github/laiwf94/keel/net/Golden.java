@@ -16,14 +16,14 @@ import java.util.HexFormat;
  * {@code -Dkeel.golden.update=true} to rewrite the files after a deliberate change, and bump the
  * format's version with it.
  */
-final class Golden {
+public final class Golden {
   static final Path ROOT = Path.of("src", "test", "resources", "golden");
   private static final int BYTES_PER_LINE = 32;
 
   private Golden() {}
 
   /** Checks {@code actual} against the golden file {@code name}, or writes it in update mode. */
-  static void check(String name, byte[] actual) {
+  public static void check(String name, byte[] actual) {
     Path file = ROOT.resolve(name);
     try {
       if (Boolean.getBoolean("keel.golden.update")) {
@@ -47,7 +47,7 @@ final class Golden {
   }
 
   /** The bytes in the golden file {@code name}. */
-  static byte[] read(String name) {
+  public static byte[] read(String name) {
     try {
       String text = Files.readString(ROOT.resolve(name), StandardCharsets.US_ASCII);
       return HexFormat.of().parseHex(text.replaceAll("\\s", ""));
