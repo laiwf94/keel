@@ -59,6 +59,37 @@ class MessageCodecTest {
         new Message.ReadIndexResponse("a", "b", 4, 17, false, 0));
   }
 
+  /**
+   * Every sample pinned to a golden file. A message type without a sample here fails {@link
+   * #everyMessageTypeHasAGoldenFile}.
+   */
+  @Test
+  void everyMessageMatchesItsGoldenFile() {
+    List<Message> samples = samples();
+    for (int i = 0; i < samples.size(); i++) {
+      Message m = samples.get(i);
+      String name = goldenName(i, m);
+      Golden.check(name, MessageCodec.encode(m));
+      assertEquals(m, MessageCodec.decode(Golden.read(name)), name);
+    }
+  }
+
+  @Test
+  void everyMessageTypeHasAGoldenFile() {
+    java.util.Set<Class<?>> covered = new java.util.HashSet<>();
+    for (Message m : samples()) {
+      covered.add(m.getClass());
+    }
+    for (Class<?> type : Message.class.getPermittedSubclasses()) {
+      org.junit.jupiter.api.Assertions.assertTrue(
+          covered.contains(type), type.getSimpleName() + " has no sample and no golden file");
+    }
+  }
+
+  static String goldenName(int i, Message m) {
+    return String.format("messages/%02d-%s.hex", i + 1, m.getClass().getSimpleName());
+  }
+
   @Test
   void everyMessageRoundTrips() {
     for (Message m : samples()) {

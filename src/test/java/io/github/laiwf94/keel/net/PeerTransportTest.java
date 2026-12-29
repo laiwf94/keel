@@ -280,6 +280,7 @@ class PeerTransportTest {
                       in.readFully(new byte[in.readInt()]);
                       byte[] reply =
                           new io.github.laiwf94.keel.codec.ByteWriter()
+                              .writeByte(Handshake.MAX_VERSION)
                               .writeString("b")
                               .writeString("c2")
                               .writeRaw(Handshake.secretId(SECRET))
@@ -348,10 +349,11 @@ class PeerTransportTest {
       DataInputStream hello = new DataInputStream(fromDialer);
       byte[] h = new byte[hello.readInt()];
       hello.readFully(h);
-      // magic (4), version (1), then the cluster id as a length-prefixed string.
-      int len = java.nio.ByteBuffer.wrap(h, 5, 4).getInt();
-      assertEquals("c1", new String(h, 9, len, StandardCharsets.UTF_8));
-      h[10] = '2';
+      // magic (4), highest and lowest versions (1 each), then the cluster id as a
+      // length-prefixed string.
+      int len = java.nio.ByteBuffer.wrap(h, 6, 4).getInt();
+      assertEquals("c1", new String(h, 10, len, StandardCharsets.UTF_8));
+      h[11] = '2';
       out.writeInt(h.length);
       out.write(h);
       out.flush();
@@ -661,6 +663,7 @@ class PeerTransportTest {
                       in.readFully(new byte[in.readInt()]);
                       byte[] reply =
                           new io.github.laiwf94.keel.codec.ByteWriter()
+                              .writeByte(Handshake.MAX_VERSION)
                               .writeString("b")
                               .writeString("c1")
                               .writeRaw(Handshake.secretId(NEXT))
@@ -703,7 +706,7 @@ class PeerTransportTest {
         io.github.laiwf94.keel.codec.ByteWriter hello =
             new io.github.laiwf94.keel.codec.ByteWriter()
                 .writeInt(Handshake.MAGIC)
-                .writeByte(Handshake.VERSION)
+                .writeByte(Handshake.LEGACY_VERSION)
                 .writeString("c1")
                 .writeString("a")
                 .writeString("b")

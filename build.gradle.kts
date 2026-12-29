@@ -79,8 +79,9 @@ tasks.test {
     // replays one, -Dkeel.sim.faults and -Dkeel.sim.steps replay it with only those faults and
     // client steps, and -Dkeel.sim.shrink=true shrinks it (at most -Dkeel.sim.shrink.budget
     // replays).
+    // -Dkeel.golden.update=true rewrites the golden files of the wire and disk formats.
     systemProperty("keel.sim.seeds", providers.systemProperty("keel.sim.seeds").getOrElse("1000"))
-    listOf("keel.sim.seed", "keel.sim.faults", "keel.sim.steps", "keel.sim.shrink", "keel.sim.shrink.budget")
+    listOf("keel.golden.update", "keel.sim.seed", "keel.sim.faults", "keel.sim.steps", "keel.sim.shrink", "keel.sim.shrink.budget")
         .forEach { name -> providers.systemProperty(name).orNull?.let { systemProperty(name, it) } }
     testLogging {
         events("failed")

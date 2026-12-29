@@ -54,7 +54,8 @@ final class PartitionProxy implements AutoCloseable {
 
   private void connect(Socket in) {
     try {
-      // Handshake frame: length, magic, version, cluster id, dialer id, ...
+      // Handshake frame: length, magic, highest version, lowest version (absent in the legacy
+      // version-3 hello), cluster id, dialer id, ...
       DataInputStream din = new DataInputStream(in.getInputStream());
       int len = din.readInt();
       if (len < 0 || len > 512) {
@@ -64,7 +65,9 @@ final class PartitionProxy implements AutoCloseable {
       din.readFully(first);
       DataInputStream p = new DataInputStream(new java.io.ByteArrayInputStream(first));
       p.readInt();
-      p.readByte();
+      if (p.readByte() > 3) {
+        p.readByte();
+      }
       p.skipBytes(p.readInt());
       byte[] dialer = new byte[p.readInt()];
       p.readFully(dialer);

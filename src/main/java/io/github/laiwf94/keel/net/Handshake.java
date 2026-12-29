@@ -5,7 +5,9 @@ import io.github.laiwf94.keel.codec.ByteWriter;
 import io.github.laiwf94.keel.raft.Member;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -21,18 +23,36 @@ import javax.crypto.spec.SecretKeySpec;
  * per-connection key for authenticating every frame.
  *
  * <pre>
- * dialer   -> listener : magic, version, dialer's cluster id, dialer id, listener id it
- *                        expects, ids of the dialer's secrets in order of preference, nonce_d
- * listener -> dialer   : listener id, listener's cluster id, chosen secret id, nonce_l,
- *                        HMAC(secret, "keel-listener" | transcript)
+ * dialer   -> listener : magic, highest version, lowest version, dialer's cluster id, dialer id,
+ *                        listener id it expects, ids of the dialer's secrets in order of
+ *                        preference, nonce_d
+ * listener -> dialer   : chosen version, listener id, listener's cluster id, chosen secret id,
+ *                        nonce_l, HMAC(secret, "keel-listener" | transcript)
  * dialer   -> listener : HMAC(secret, "keel-dialer" | transcript)
  * key = HMAC(secret, "keel-session" | transcript)
- * transcript = cluster ids | node ids | offered secret ids | chosen secret id | nonces
+ * transcript = versions offered and chosen | cluster ids | node ids | offered secret ids |
+ *              chosen secret id | nonces
  * </pre>
  *
- * Each side proves it knows the secret over the other side's fresh nonce, so a recorded handshake
- * cannot be replayed, and the distinct labels stop one side's proof from being reflected back as
- * the other's. Traffic is authenticated, not encrypted.
+ * <p><b>Protocol versions.</b> The dialer offers the range of peer protocol versions it speaks and
+ * the listener chooses the highest version both speak, or refuses the dialer if there is none. The
+ * session then carries the {@linkplain Session#version() chosen version}, and everything sent on
+ * the connection must be understood by a node of that version. The offered range and the choice are
+ * part of the transcript, so a party in the middle cannot lower the version without breaking both
+ * proofs. Every future version must keep the hello's layout up to the nonce and the reply's leading
+ * version byte, so that a node can always read the range a newer node offers and answer it.
+ *
+ * <p>Version {@value #LEGACY_VERSION} came before negotiation: its hello has a single version byte
+ * and no lowest version, its reply no version, and its transcript no versions. A listener that
+ * speaks it reads such a hello as version {@value #LEGACY_VERSION}. A node of that version refuses
+ * a hello with a higher version byte by closing the connection, so a dialer that is {@linkplain
+ * Refused refused} before any reply may dial again with the legacy hello, which is how a node
+ * reaches a peer that has not been upgraded yet during a rolling upgrade. Once a release no longer
+ * speaks version {@value #LEGACY_VERSION}, neither side accepts or sends the legacy hello.
+ *
+ * <p>Each side proves it knows the secret over the other side's fresh nonce, so a recorded
+ * handshake cannot be replayed, and the distinct labels stop one side's proof from being reflected
+ * back as the other's. Traffic is authenticated, not encrypted.
  *
  * <p>A node holds one or two secrets: its current one and, while the cluster secret is being
  * rotated, the next one. The dialer offers the ids of both, current first, and the listener picks
@@ -49,7 +69,42 @@ import javax.crypto.spec.SecretKeySpec;
  */
 final class Handshake {
   static final int MAGIC = 0x4b45454c; // "KEEL"
-  static final int VERSION = 3;
+
+  /** The last protocol version without negotiation, with its own hello, reply and transcript. */
+  static final int LEGACY_VERSION = 3;
+
+  /** The lowest peer protocol version this release speaks. */
+  static final int MIN_VERSION = 3;
+
+  /** The highest peer protocol version this release speaks, and the one it prefers. */
+  static final int MAX_VERSION = 4;
+
+  /** The range of protocol versions a node speaks, inclusive at both ends. */
+  record Versions(int min, int max) {
+    static final Versions SUPPORTED = new Versions(MIN_VERSION, MAX_VERSION);
+
+    Versions {
+      if (min < 1 || max > 255 || min > max) {
+        throw new IllegalArgumentException("bad protocol version range " + min + ".." + max);
+      }
+    }
+
+    boolean contains(int version) {
+      return version >= min && version <= max;
+    }
+
+    /** Whether this range includes the legacy version, which only the legacy hello can carry. */
+    boolean speaksLegacy() {
+      return contains(LEGACY_VERSION);
+    }
+
+    /** The highest negotiated version (above the legacy one) in both ranges, or -1 if none. */
+    int highestCommon(int otherMin, int otherMax) {
+      int v = Math.min(max, otherMax);
+      return v >= Math.max(Math.max(min, otherMin), LEGACY_VERSION + 1) ? v : -1;
+    }
+  }
+
   static final int NONCE_BYTES = 32;
   static final int SECRET_ID_BYTES = 8;
   static final int MAX_SECRETS = 2;
@@ -61,11 +116,18 @@ final class Handshake {
     private final String peerId;
     private final byte[] key;
     private final int secretIndex;
+    private final int version;
 
-    Session(String peerId, byte[] key, int secretIndex) {
+    Session(String peerId, byte[] key, int secretIndex, int version) {
       this.peerId = peerId;
       this.key = key;
       this.secretIndex = secretIndex;
+      this.version = version;
+    }
+
+    /** The protocol version both sides speak on this connection. */
+    int version() {
+      return version;
     }
 
     /** Which of this node's secrets keys the session: 0 for the current one, 1 for the next. */
@@ -109,21 +171,48 @@ final class Handshake {
       String expectedPeer,
       List<byte[]> secrets)
       throws IOException {
+    return dial(
+        in, out, clusterId, selfId, expectedPeer, secrets, Versions.SUPPORTED, false, nonce());
+  }
+
+  /**
+   * Dials offering the protocol versions in {@code versions}. With {@code legacy} it sends the
+   * hello of version {@value #LEGACY_VERSION} instead, which {@code versions} must include; a
+   * dialer does that only after a listener refused its negotiating hello without a reply.
+   *
+   * @throws Refused if the listener closed the connection before it replied
+   */
+  static Session dial(
+      DataInputStream in,
+      DataOutputStream out,
+      ClusterId clusterId,
+      String selfId,
+      String expectedPeer,
+      List<byte[]> secrets,
+      Versions versions,
+      boolean legacy,
+      byte[] nonceD)
+      throws IOException {
     checkSecrets(secrets);
+    if (legacy ? !versions.speaksLegacy() : versions.max() <= LEGACY_VERSION) {
+      throw new IllegalArgumentException(
+          (legacy ? "no legacy hello" : "only the legacy hello") + " for versions " + versions);
+    }
     String ownCluster = clusterId.wire();
-    byte[] nonceD = nonce();
     List<byte[]> offered = ids(secrets);
-    ByteWriter hello =
-        new ByteWriter()
-            .writeInt(MAGIC)
-            .writeByte(VERSION)
-            .writeString(ownCluster)
-            .writeString(selfId)
-            .writeString(expectedPeer)
-            .writeByte(offered.size());
-    offered.forEach(hello::writeRaw);
-    writeFrame(out, hello.writeRaw(nonceD).toByteArray());
-    ByteReader r = new ByteReader(readFrame(in));
+    writeFrame(out, hello(versions, legacy, ownCluster, selfId, expectedPeer, offered, nonceD));
+    byte[] replyFrame;
+    try {
+      replyFrame = readFrame(in);
+    } catch (EOFException | SocketException e) {
+      throw new Refused(expectedPeer, e);
+    }
+    ByteReader r = new ByteReader(replyFrame);
+    int version = legacy ? LEGACY_VERSION : r.readByte();
+    if (!legacy && (version <= LEGACY_VERSION || !versions.contains(version))) {
+      throw new AuthenticationException(
+          "listener chose protocol version " + version + ", not in " + versions);
+    }
     String peer = r.readString(64);
     String peerCluster = r.readString(64);
     byte[] chosen = readRaw(r, SECRET_ID_BYTES);
@@ -143,13 +232,43 @@ final class Handshake {
     }
     byte[] secret = secrets.get(index);
     byte[] transcript =
-        transcript(ownCluster, peerCluster, selfId, peer, offered, chosen, nonceD, nonceL);
+        transcript(
+            legacy ? null : new int[] {versions.min(), versions.max(), version},
+            ownCluster,
+            peerCluster,
+            selfId,
+            peer,
+            offered,
+            chosen,
+            nonceD,
+            nonceL);
     if (!MessageDigest.isEqual(proof, hmac(secret, "keel-listener", transcript))) {
       throw new AuthenticationException("listener " + peer + " does not know the cluster secret");
     }
     clusterId.adopt(peerCluster);
     writeFrame(out, hmac(secret, "keel-dialer", transcript));
-    return new Session(peer, hmac(secret, "keel-session", transcript), index);
+    return new Session(peer, hmac(secret, "keel-session", transcript), index, version);
+  }
+
+  /** The dialer's first frame. */
+  static byte[] hello(
+      Versions versions,
+      boolean legacy,
+      String cluster,
+      String selfId,
+      String expectedPeer,
+      List<byte[]> offered,
+      byte[] nonceD) {
+    ByteWriter hello = new ByteWriter().writeInt(MAGIC);
+    if (legacy) {
+      hello.writeByte(LEGACY_VERSION);
+    } else {
+      hello.writeByte(versions.max()).writeByte(versions.min());
+    }
+    hello.writeString(cluster).writeString(selfId).writeString(expectedPeer);
+    hello.writeByte(offered.size());
+    offered.forEach(hello::writeRaw);
+    return hello.writeRaw(nonceD).toByteArray();
   }
 
   static Session accept(
@@ -169,15 +288,46 @@ final class Handshake {
       String selfId,
       List<byte[]> secrets)
       throws IOException {
+    return accept(in, out, clusterId, selfId, secrets, Versions.SUPPORTED);
+  }
+
+  /**
+   * Accepts a dialer that speaks a protocol version in {@code versions}, choosing the highest
+   * version both speak.
+   */
+  static Session accept(
+      DataInputStream in,
+      DataOutputStream out,
+      ClusterId clusterId,
+      String selfId,
+      List<byte[]> secrets,
+      Versions versions)
+      throws IOException {
     checkSecrets(secrets);
     String ownCluster = clusterId.wire();
     ByteReader r = new ByteReader(readFrame(in));
     if (r.readInt() != MAGIC) {
       throw new AuthenticationException("not a keel peer");
     }
-    int version = r.readByte();
-    if (version != VERSION) {
-      throw new AuthenticationException("unsupported protocol version " + version);
+    int dialerMax = r.readByte();
+    boolean legacy = dialerMax == LEGACY_VERSION;
+    int dialerMin = legacy ? LEGACY_VERSION : dialerMax > LEGACY_VERSION ? r.readByte() : -1;
+    int version;
+    if (legacy) {
+      version = versions.speaksLegacy() ? LEGACY_VERSION : -1;
+    } else if (dialerMin < 1 || dialerMin > dialerMax) {
+      throw new AuthenticationException("unsupported protocol version " + dialerMax);
+    } else {
+      version = versions.highestCommon(dialerMin, dialerMax);
+    }
+    if (version < 0) {
+      throw new AuthenticationException(
+          "peer speaks protocol versions "
+              + (legacy ? LEGACY_VERSION : dialerMin + ".." + dialerMax)
+              + ", this node "
+              + versions.min()
+              + ".."
+              + versions.max());
     }
     String cluster = r.readString(64);
     String dialer = r.readString(64);
@@ -220,10 +370,23 @@ final class Handshake {
     }
     byte[] nonceL = nonce();
     byte[] transcript =
-        transcript(cluster, ownCluster, dialer, selfId, offered, chosen, nonceD, nonceL);
+        transcript(
+            legacy ? null : new int[] {dialerMin, dialerMax, version},
+            cluster,
+            ownCluster,
+            dialer,
+            selfId,
+            offered,
+            chosen,
+            nonceD,
+            nonceL);
+    ByteWriter reply = new ByteWriter();
+    if (!legacy) {
+      reply.writeByte(version);
+    }
     writeFrame(
         out,
-        new ByteWriter()
+        reply
             .writeString(selfId)
             .writeString(ownCluster)
             .writeRaw(chosen)
@@ -235,7 +398,7 @@ final class Handshake {
       throw new AuthenticationException("peer " + dialer + " does not know the cluster secret");
     }
     clusterId.adopt(cluster);
-    return new Session(dialer, hmac(secret, "keel-session", transcript), index);
+    return new Session(dialer, hmac(secret, "keel-session", transcript), index, version);
   }
 
   /**
@@ -281,7 +444,12 @@ final class Handshake {
     return -1;
   }
 
+  /**
+   * The transcript both proofs cover. {@code versions} holds the dialer's lowest and highest
+   * versions and the chosen one, or is null for the legacy version, whose transcript has none.
+   */
   private static byte[] transcript(
+      int[] versions,
       String dialerCluster,
       String listenerCluster,
       String dialer,
@@ -290,18 +458,20 @@ final class Handshake {
       byte[] chosen,
       byte[] nonceD,
       byte[] nonceL) {
-    ByteWriter w =
-        new ByteWriter()
-            .writeString(dialerCluster)
-            .writeString(listenerCluster)
-            .writeString(dialer)
-            .writeString(listener)
-            .writeByte(offered.size());
+    ByteWriter w = new ByteWriter();
+    if (versions != null) {
+      w.writeByte(versions[0]).writeByte(versions[1]).writeByte(versions[2]);
+    }
+    w.writeString(dialerCluster)
+        .writeString(listenerCluster)
+        .writeString(dialer)
+        .writeString(listener)
+        .writeByte(offered.size());
     offered.forEach(w::writeRaw);
     return w.writeRaw(chosen).writeRaw(nonceD).writeRaw(nonceL).toByteArray();
   }
 
-  private static byte[] nonce() {
+  static byte[] nonce() {
     byte[] b = new byte[NONCE_BYTES];
     RANDOM.nextBytes(b);
     return b;
@@ -340,6 +510,19 @@ final class Handshake {
     byte[] b = new byte[len];
     in.readFully(b);
     return b;
+  }
+
+  /**
+   * The listener closed the connection after the hello without replying: it refused the dialer,
+   * which may be because it does not read this hello at all.
+   */
+  static final class Refused extends AuthenticationException {
+    private static final long serialVersionUID = 1L;
+
+    Refused(String peer, IOException cause) {
+      super(peer + " closed the connection before replying to the hello");
+      initCause(cause);
+    }
   }
 
   /** The other side failed authentication or spoke an unexpected protocol. */

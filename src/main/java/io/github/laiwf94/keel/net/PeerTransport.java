@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -81,6 +82,8 @@ public final class PeerTransport implements AutoCloseable {
   private final Semaphore inboundSlots;
   private final Map<String, Peer> peers = new ConcurrentHashMap<>();
   private final List<Socket> inboundSockets = new ArrayList<>();
+  private final Map<String, Integer> outboundVersions = new ConcurrentHashMap<>();
+  private volatile Handshake.Versions versions = Handshake.Versions.SUPPORTED;
   private volatile boolean closed;
   private Thread acceptor;
 
@@ -173,6 +176,20 @@ public final class PeerTransport implements AutoCloseable {
     this.server = new ServerSocket();
     server.setReuseAddress(true);
     server.bind(bind);
+  }
+
+  /** Speaks only the protocol versions in {@code v}, to stand in for an older or newer release. */
+  void useVersions(Handshake.Versions v) {
+    versions = v;
+  }
+
+  /**
+   * The protocol version this node and {@code peer} chose on this node's current connection to the
+   * peer, or empty if it has not connected yet.
+   */
+  public OptionalInt protocolVersion(String peer) {
+    Integer v = outboundVersions.get(peer);
+    return v == null ? OptionalInt.empty() : OptionalInt.of(v);
   }
 
   public void start() {
@@ -270,7 +287,7 @@ public final class PeerTransport implements AutoCloseable {
       }
       DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
       DataOutputStream out = new DataOutputStream(s.getOutputStream());
-      Handshake.Session session = Handshake.accept(in, out, clusterId, selfId, secrets);
+      Handshake.Session session = Handshake.accept(in, out, clusterId, selfId, secrets, versions);
       countSecret(session);
       s.setSoTimeout((int) opts.idleTimeout().toMillis());
       FrameReader frames = new FrameReader(in, session.key(), opts.maxFrameBytes());
@@ -378,6 +395,11 @@ public final class PeerTransport implements AutoCloseable {
     Socket socket;
     FrameWriter writer;
     long backoffMs;
+    // Set after a peer closed the connection on the negotiating hello, so the next attempt sends
+    // the legacy hello that a node from before negotiation reads. Cleared by that attempt either
+    // way, so every new connection offers negotiation first and a node that was upgraded meanwhile
+    // is not held to the legacy version.
+    boolean legacyNext;
 
     Peer(String id) {
       this.id = id;
@@ -435,8 +457,22 @@ public final class PeerTransport implements AutoCloseable {
         DataInputStream in = new DataInputStream(stream.getInputStream());
         DataOutputStream out =
             new DataOutputStream(new BufferedOutputStream(stream.getOutputStream(), 65536));
-        Handshake.Session session = Handshake.dial(in, out, clusterId, selfId, id, secrets);
+        Handshake.Versions v = versions;
+        boolean legacy = (legacyNext && v.speaksLegacy()) || v.max() <= Handshake.LEGACY_VERSION;
+        Handshake.Session session;
+        try {
+          session =
+              Handshake.dial(in, out, clusterId, selfId, id, secrets, v, legacy, Handshake.nonce());
+        } catch (Handshake.Refused e) {
+          legacyNext = !legacy && v.speaksLegacy();
+          throw e;
+        } catch (IOException | RuntimeException e) {
+          legacyNext = false;
+          throw e;
+        }
+        legacyNext = false;
         countSecret(session);
+        outboundVersions.put(id, session.version());
         socket = s;
         writer = new FrameWriter(out, session.key());
         return writer;
@@ -448,6 +484,7 @@ public final class PeerTransport implements AutoCloseable {
 
     private void disconnect() {
       writer = null;
+      outboundVersions.remove(id);
       if (socket != null) {
         closeQuietly(socket);
         socket = null;
