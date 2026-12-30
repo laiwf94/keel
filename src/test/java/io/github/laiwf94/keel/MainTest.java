@@ -14,6 +14,7 @@ import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Entry;
 import io.github.laiwf94.keel.raft.EntryType;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.SnapshotMeta;
@@ -620,6 +621,12 @@ class MainTest {
     assertEquals(0, ready.readyMaxApplyLag());
     assertEquals(NodeLoop.Settings.DEFAULT_SLOW_FOLLOWER_MS, c.loop().slowFollowerMs());
     assertEquals(NodeLoop.Settings.DEFAULT_READY_MAX_APPLY_LAG, c.loop().readyMaxApplyLag());
+    assertEquals(Feature.LATEST, c.maxFeatureVersion());
+    assertEquals(
+        1,
+        Main.serverConfig(
+                new Main.Args(new String[] {"server", "--max-feature-version", "1"}, 1, env))
+            .maxFeatureVersion());
 
     Path secretFile = tmp.resolve("secret");
     Files.writeString(secretFile, "from a file, long enough\n");
@@ -757,6 +764,9 @@ class MainTest {
           {"--slow-follower-after", "soon"},
           {"--ready-max-apply-lag", "-1"},
           {"--ready-max-apply-lag", "lots"},
+          {"--max-feature-version", "0"},
+          {"--max-feature-version", Integer.toString(Feature.LATEST + 1)},
+          {"--max-feature-version", "latest"},
           {"--log-level", "loud"},
           {"--peer-bind", "x"},
           {"--tls-cert", "n1.crt"},

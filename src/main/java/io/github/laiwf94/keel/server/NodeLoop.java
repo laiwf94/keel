@@ -408,6 +408,17 @@ public final class NodeLoop implements AutoCloseable {
         });
   }
 
+  /**
+   * Proposes a command this node makes for itself, such as raising the cluster feature version. It
+   * is not a client write: it does not count against {@link Settings#maxPendingWrites()} or in the
+   * writes shed under load, so a burst of client writes cannot refuse it, nor it a client write.
+   * Callers propose one at a time.
+   */
+  CompletableFuture<Outcome> proposeControl(byte[] command) {
+    proposals.inc();
+    return change(cb -> replica.propose(command, Optional.empty(), cb), () -> {});
+  }
+
   /** An outcome in a few words, for a span line. */
   static String describe(Outcome o) {
     return switch (o) {
@@ -970,6 +981,21 @@ public final class NodeLoop implements AutoCloseable {
     if (!prev.config().equals(next.config())) {
       log.info("configuration", "voters", next.config().voterIds(), "members", next.config().ids());
     }
+  }
+
+  /**
+   * Sets the highest feature version this node reports to its leaders. Call before {@link #start}.
+   */
+  public void supportFeatures(int version) {
+    replica.node().supportFeatures(version);
+  }
+
+  /**
+   * On a leader, the highest feature version every member supports ({@link
+   * RaftNode#clusterFeatureSupport}); 0 otherwise. Only on the loop thread, as in a read's query.
+   */
+  int clusterFeatureSupport() {
+    return replica.node().clusterFeatureSupport();
   }
 
   /** The state machine, for reads that run on the loop thread. */

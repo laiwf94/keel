@@ -77,7 +77,7 @@ final class Handshake {
   static final int MIN_VERSION = 3;
 
   /** The highest peer protocol version this release speaks, and the one it prefers. */
-  static final int MAX_VERSION = 4;
+  static final int MAX_VERSION = 5;
 
   /** The range of protocol versions a node speaks, inclusive at both ends. */
   record Versions(int min, int max) {

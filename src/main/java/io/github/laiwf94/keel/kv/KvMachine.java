@@ -3,6 +3,7 @@ package io.github.laiwf94.keel.kv;
 import io.github.laiwf94.keel.codec.ByteWriter;
 import io.github.laiwf94.keel.codec.CodecException;
 import io.github.laiwf94.keel.codec.StreamReader;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.replica.StateMachine;
 import java.io.IOException;
 import java.io.InputStream;
@@ -249,6 +250,10 @@ public final class KvMachine implements StateMachine {
   // only moves forward, that is also the one that expires first.
   private final LinkedHashMap<Long, Session> sessions = new LinkedHashMap<>(16, 0.75f, true);
   private long clock;
+  // The cluster's feature version, raised by FEATURE commands; volatile so monitoring may read it
+  // off the loop thread.
+  private volatile int featureVersion = Feature.BASE.version();
+  private final int maxFeatureVersion;
   private final WatchHub watches;
   // The changes made by the entry being applied, handed to the watch history when it is done.
   private final List<WatchHub.Change> changed = new ArrayList<>();
@@ -259,12 +264,37 @@ public final class KvMachine implements StateMachine {
 
   /** A machine that records its changes in {@code watches}. */
   public KvMachine(long sessionTimeoutMs, int maxSessions, WatchHub watches) {
+    this(sessionTimeoutMs, maxSessions, watches, Feature.LATEST);
+  }
+
+  /**
+   * A machine that records its changes in {@code watches} and supports feature versions up to
+   * {@code maxFeatureVersion}, which tests set to stand in for an older or newer release.
+   */
+  public KvMachine(
+      long sessionTimeoutMs, int maxSessions, WatchHub watches, int maxFeatureVersion) {
     if (sessionTimeoutMs < 1 || maxSessions < 1) {
       throw new IllegalArgumentException("session limits must be positive");
     }
     this.sessionTimeoutMs = sessionTimeoutMs;
     this.maxSessions = maxSessions;
     this.watches = Objects.requireNonNull(watches, "watches");
+    this.maxFeatureVersion = Feature.validate(maxFeatureVersion);
+  }
+
+  /** The cluster's feature version as of the last entry applied. */
+  public int featureVersion() {
+    return featureVersion;
+  }
+
+  /** The highest feature version this machine supports. */
+  public int maxFeatureVersion() {
+    return maxFeatureVersion;
+  }
+
+  /** Whether {@code f} is on in the cluster as of the last entry applied. */
+  public boolean enabled(Feature f) {
+    return f.enabledAt(featureVersion);
   }
 
   /** The recent changes, for watchers. */
@@ -281,12 +311,47 @@ public final class KvMachine implements StateMachine {
       watches.append(index, List.of());
       return new Result(Result.Status.INVALID, 0).encode();
     }
+    if (c.op() == Command.Op.FEATURE) {
+      // Before anything changes, so a node that stops here has applied nothing of the entry.
+      checkSupported(c.featureVersion());
+    }
     clock = Math.max(clock, c.timestamp());
     expireSessions();
     Result r = execute(index, c);
     watches.append(index, changed.isEmpty() ? List.of() : List.copyOf(changed));
     changed.clear();
     return r.encode();
+  }
+
+  /**
+   * Raises the cluster's feature version, never lowering it. A version past what this release
+   * supports means the leader counted this node as upgraded when it is not, or the node was rolled
+   * back past the cluster's version; carrying on would mean reading entries and snapshots it does
+   * not understand, so it stops here, leaving the entry unapplied for a later release to apply.
+   */
+  private void raiseFeatureVersion(int version) {
+    featureVersion = Math.max(featureVersion, version);
+  }
+
+  private void checkSupported(int version) {
+    if (version > maxFeatureVersion) {
+      throw new UnsupportedFeatureException(version, maxFeatureVersion);
+    }
+  }
+
+  /** The cluster's feature version is past what this release supports. */
+  public static final class UnsupportedFeatureException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    UnsupportedFeatureException(int version, int max) {
+      super(
+          "the cluster is at feature version "
+              + version
+              + " and this release supports versions up to "
+              + max
+              + "; start the node with a release that supports version "
+              + version);
+    }
   }
 
   @Override
@@ -300,6 +365,10 @@ public final class KvMachine implements StateMachine {
   }
 
   private Result execute(long index, Command c) {
+    if (c.op() == Command.Op.FEATURE) {
+      raiseFeatureVersion(c.featureVersion());
+      return new Result(Result.Status.OK, featureVersion);
+    }
     if (c.op() == Command.Op.EXPIRE) {
       return new Result(Result.Status.OK, removeExpired(c.maxExpired()));
     }
@@ -543,6 +612,10 @@ public final class KvMachine implements StateMachine {
    * result. It is now written with the floor and no result, which that layout read the same way,
    * and the results follow in their own section. Each section after the sessions is new, so a
    * snapshot written before it, which ends earlier, still restores.
+   *
+   * <p>The last section, the cluster's feature version, is written only once that version is past
+   * {@link Feature#BASE}, so until then a snapshot is exactly what a release from before feature
+   * versions writes and reads.
    */
   @Override
   public void snapshot(OutputStream out) throws IOException {
@@ -594,6 +667,9 @@ public final class KvMachine implements StateMachine {
       if (w.size() >= FLUSH) {
         w.drainTo(out);
       }
+    }
+    if (featureVersion > Feature.BASE.version()) {
+      w.writeInt(featureVersion);
     }
     w.drainTo(out);
     out.flush();
@@ -666,8 +742,17 @@ public final class KvMachine implements StateMachine {
         }
       }
     }
+    int newFeatureVersion = Feature.BASE.version();
+    if (!r.atEnd()) {
+      newFeatureVersion = r.readInt();
+      if (newFeatureVersion <= Feature.BASE.version()) {
+        throw new CodecException("a feature version section with version " + newFeatureVersion);
+      }
+      checkSupported(newFeatureVersion);
+    }
     r.expectEnd();
     watches.forget();
+    featureVersion = newFeatureVersion;
     clock = newClock;
     data.clear();
     data.putAll(newData);

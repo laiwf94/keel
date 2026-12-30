@@ -3,6 +3,7 @@ package io.github.laiwf94.keel.server;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
@@ -61,6 +62,9 @@ final class LocalCluster implements AutoCloseable {
 
   /** Per node: how it joins the cluster, for a node started outside it. */
   final Map<String, KeelServer.Join> joins = new java.util.HashMap<>();
+
+  // The highest feature version each node supports, where a test sets one other than the latest.
+  final Map<String, Integer> maxFeatures = new java.util.HashMap<>();
 
   /** Writes a node lets wait for an answer before it refuses more with 503. */
   int maxPendingWrites = NodeLoop.Settings.DEFAULT_MAX_PENDING_WRITES;
@@ -154,7 +158,8 @@ final class LocalCluster implements AutoCloseable {
         watches,
         rateLimits,
         diskMarks,
-        Optional.ofNullable(joins.get(id)));
+        Optional.ofNullable(joins.get(id)),
+        maxFeatures.getOrDefault(id, Feature.LATEST));
   }
 
   KeelServer start(String id) throws IOException {

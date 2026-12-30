@@ -30,7 +30,7 @@ keel members
 ```
 
 ```text
-{"id":"n1","cluster_id":"dd5acddd3fdc13738c438d8e1c31dbc4","role":"leader","term":1,"leader":"n1","commit_index":2550,"applied_index":2550,"last_index":2550,"snapshot_index":0,"members":[...]}
+{"id":"n1","cluster_id":"dd5acddd3fdc13738c438d8e1c31dbc4","role":"leader","term":1,"leader":"n1","commit_index":2550,"applied_index":2550,"last_index":2550,"snapshot_index":0,"feature_version":2,"max_feature_version":2,"members":[...]}
 {"members":[{"id":"n1","peer":"127.0.0.1:7001","client":"127.0.0.1:8081","voter":true},{"id":"n2","peer":"127.0.0.1:7002","client":"127.0.0.1:8082","voter":true},{"id":"n3","peer":"127.0.0.1:7003","client":"127.0.0.1:8083","voter":true}]}
 ```
 
@@ -116,7 +116,7 @@ echo "backup: $(sed -nE 's/^holds ([0-9]+) keys.*/\1/p' "$backup.check") keys," 
 ```
 
 ```text
-{"id":"r1","cluster_id":"keel-restored-1","role":"leader","term":2,"leader":"r1","commit_index":2551,"applied_index":2551,"last_index":2551,"snapshot_index":2550,"members":[{"id":"r1","peer":"127.0.0.1:7101","client":"127.0.0.1:8181","voter":true}]}
+{"id":"r1","cluster_id":"keel-restored-1","role":"leader","term":2,"leader":"r1","commit_index":2551,"applied_index":2551,"last_index":2551,"snapshot_index":2550,"feature_version":2,"max_feature_version":2,"members":[{"id":"r1","peer":"127.0.0.1:7101","client":"127.0.0.1:8181","voter":true}]}
 backup: 2541 keys, restored cluster: 2541 keys
 ```
 
@@ -157,7 +157,7 @@ keel status --endpoints http://127.0.0.1:8183
 
 ```text
 version 2556
-{"id":"r3","cluster_id":"keel-restored-1","role":"follower","term":2,"leader":"r1","commit_index":2556,"applied_index":2556,"last_index":2556,"snapshot_index":2550,"members":[...]}
+{"id":"r3","cluster_id":"keel-restored-1","role":"follower","term":2,"leader":"r1","commit_index":2556,"applied_index":2556,"last_index":2556,"snapshot_index":2550,"feature_version":2,"max_feature_version":2,"members":[...]}
 ```
 
 Take a backup of the new cluster as soon as it serves, as in step 1. Backups of the old cluster still restore, but they do not hold the writes made since.

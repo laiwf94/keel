@@ -10,6 +10,7 @@ import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.client.KeelException;
 import io.github.laiwf94.keel.net.TestPki;
 import io.github.laiwf94.keel.net.Tls;
+import io.github.laiwf94.keel.raft.Feature;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -121,6 +122,8 @@ class HttpsTest {
     try (LocalCluster c = single(tmp.resolve("good"), ca.issue("n1"))) {
       List<URI> eps = List.of(URI.create(c.url("n1")));
       c.leaderId();
+      // The leader raises the feature version through the log on its own; let that land first.
+      FeatureGateTest.awaitVersion(c, Feature.LATEST);
       long applied = c.servers.get("n1").loop().status().appliedIndex();
       // A client that trusts another CA, or only the JDK's default CAs, never sends a request.
       KeelException wrongCa =

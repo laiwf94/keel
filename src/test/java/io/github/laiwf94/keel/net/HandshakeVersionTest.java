@@ -38,7 +38,9 @@ class HandshakeVersionTest {
   static final byte[] SECRET = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
   static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
   static final Versions OLD = new Versions(3, 3);
-  static final Versions NEXT = new Versions(3, 5);
+  // The release before feature versions, which negotiated up to version 4.
+  static final Versions PREVIOUS = new Versions(3, 4);
+  static final Versions NEXT = new Versions(3, 6);
 
   final Map<String, InetSocketAddress> addresses = new ConcurrentHashMap<>();
   final List<PeerTransport> open = new ArrayList<>();
@@ -157,20 +159,23 @@ class HandshakeVersionTest {
   void bothSidesChooseTheHighestVersionTheyShare() throws Exception {
     assertAgreed(handshake(Versions.SUPPORTED, false, Versions.SUPPORTED), Handshake.MAX_VERSION);
     // A release that speaks one version more meets this one, in either direction, on this one's.
-    assertAgreed(handshake(NEXT, false, Versions.SUPPORTED), 4);
-    assertAgreed(handshake(Versions.SUPPORTED, false, NEXT), 4);
-    assertAgreed(handshake(NEXT, false, NEXT), 5);
-    // A release that dropped versions below 5 meets one that speaks up to 5.
-    assertAgreed(handshake(new Versions(5, 6), false, NEXT), 5);
+    assertAgreed(handshake(NEXT, false, Versions.SUPPORTED), 5);
+    assertAgreed(handshake(Versions.SUPPORTED, false, NEXT), 5);
+    assertAgreed(handshake(NEXT, false, NEXT), 6);
+    // The previous release, one version less, meets this one on its own version.
+    assertAgreed(handshake(PREVIOUS, false, Versions.SUPPORTED), 4);
+    assertAgreed(handshake(Versions.SUPPORTED, false, PREVIOUS), 4);
+    // A release that dropped versions below 6 meets one that speaks up to 6.
+    assertAgreed(handshake(new Versions(6, 7), false, NEXT), 6);
   }
 
   @Test
   void rangesWithNothingInCommonAreRefused() throws Exception {
-    Outcome o = handshake(new Versions(5, 6), false, Versions.SUPPORTED);
+    Outcome o = handshake(new Versions(6, 7), false, Versions.SUPPORTED);
     assertInstanceOf(Handshake.Refused.class, o.dialError());
     assertTrue(
-        o.acceptError().getMessage().contains("versions 5..6"), o.acceptError().getMessage());
-    o = handshake(Versions.SUPPORTED, false, new Versions(5, 5));
+        o.acceptError().getMessage().contains("versions 6..7"), o.acceptError().getMessage());
+    o = handshake(Versions.SUPPORTED, false, new Versions(6, 6));
     assertInstanceOf(Handshake.Refused.class, o.dialError());
     assertNotNull(o.acceptError());
   }
@@ -182,7 +187,7 @@ class HandshakeVersionTest {
     Outcome o = handshake(Versions.SUPPORTED, false, OLD);
     assertInstanceOf(Handshake.Refused.class, o.dialError());
     assertTrue(
-        o.acceptError().getMessage().contains("versions 3..4, this node 3..3"),
+        o.acceptError().getMessage().contains("versions 3..5, this node 3..3"),
         o.acceptError().getMessage());
     assertAgreed(handshake(Versions.SUPPORTED, true, OLD), 3);
     // An upgraded listener still reads the legacy hello of a node that has not been upgraded.
@@ -236,7 +241,7 @@ class HandshakeVersionTest {
 
   @Test
   void aPartyInTheMiddleCannotLowerTheVersion() throws Exception {
-    // Rewriting the dialer's highest version from 5 to 4 makes the listener choose 4, but its
+    // Rewriting the dialer's highest version from 6 to 5 makes the listener choose 5, but its
     // proof covers the rewritten range, so the dialer refuses it.
     Outcome o =
         handshake(
@@ -245,13 +250,13 @@ class HandshakeVersionTest {
             NEXT,
             h -> {
               byte[] c = h.clone();
-              c[4] = 4;
+              c[4] = 5;
               return c;
             },
             UnaryOperator.identity());
     assertTrue(o.dialError().getMessage().contains("does not know"), o.dialError().getMessage());
     assertNull(o.listener());
-    // Rewriting the listener's choice from 5 to 4 breaks its proof in the same way.
+    // Rewriting the listener's choice from 6 to 5 breaks its proof in the same way.
     o =
         handshake(
             NEXT,
@@ -260,7 +265,7 @@ class HandshakeVersionTest {
             UnaryOperator.identity(),
             r -> {
               byte[] c = r.clone();
-              c[0] = 4;
+              c[0] = 5;
               return c;
             });
     assertTrue(o.dialError().getMessage().contains("does not know"), o.dialError().getMessage());
@@ -333,7 +338,8 @@ class HandshakeVersionTest {
     assertTrue(Versions.SUPPORTED.speaksLegacy());
     assertFalse(new Versions(4, 5).speaksLegacy());
     assertEquals(-1, OLD.highestCommon(3, 3));
-    assertEquals(4, Versions.SUPPORTED.highestCommon(3, 9));
+    assertEquals(Handshake.MAX_VERSION, Versions.SUPPORTED.highestCommon(3, 9));
+    assertEquals(4, Versions.SUPPORTED.highestCommon(3, 4));
     // The legacy hello needs a range with version 3; a negotiating one needs a version above it.
     assertThrows(IllegalArgumentException.class, () -> handshakeArgs(new Versions(4, 4), true));
     assertThrows(IllegalArgumentException.class, () -> handshakeArgs(OLD, false));
@@ -362,8 +368,12 @@ class HandshakeVersionTest {
     Golden.check(
         "handshake/hello-v3-legacy.hex",
         Handshake.hello(Versions.SUPPORTED, true, "c1", "a", "b", ids, nonce));
+    // The previous release's hello, which this one must keep reading.
     Golden.check(
         "handshake/hello-v3-to-v4.hex",
+        Handshake.hello(PREVIOUS, false, "c1", "a", "b", ids, nonce));
+    Golden.check(
+        "handshake/hello-v3-to-v5.hex",
         Handshake.hello(Versions.SUPPORTED, false, "c1", "a", "b", ids, nonce));
   }
 
@@ -432,16 +442,23 @@ class HandshakeVersionTest {
     List<Message> aIn = new CopyOnWriteArrayList<>();
     List<Message> bIn = new CopyOnWriteArrayList<>();
     List<Message> cIn = new CopyOnWriteArrayList<>();
+    List<Message> pIn = new CopyOnWriteArrayList<>();
     PeerTransport a = transport("a", Versions.SUPPORTED, aIn);
     PeerTransport b = transport("b", NEXT, bIn);
     PeerTransport c = transport("c", NEXT, cIn);
+    PeerTransport p = transport("p", PREVIOUS, pIn);
     deliver(a, "a", "b", bIn);
     deliver(b, "b", "a", aIn);
     deliver(b, "b", "c", cIn);
-    assertEquals(OptionalInt.of(4), a.protocolVersion("b"));
-    assertEquals(OptionalInt.of(4), b.protocolVersion("a"));
-    assertEquals(OptionalInt.of(5), b.protocolVersion("c"));
-    assertEquals(0, a.rejectedCount() + b.rejectedCount() + c.rejectedCount());
+    deliver(a, "a", "p", pIn);
+    aIn.clear();
+    deliver(p, "p", "a", aIn);
+    assertEquals(OptionalInt.of(5), a.protocolVersion("b"));
+    assertEquals(OptionalInt.of(5), b.protocolVersion("a"));
+    assertEquals(OptionalInt.of(6), b.protocolVersion("c"));
+    assertEquals(OptionalInt.of(4), a.protocolVersion("p"));
+    assertEquals(OptionalInt.of(4), p.protocolVersion("a"));
+    assertEquals(0, a.rejectedCount() + b.rejectedCount() + c.rejectedCount() + p.rejectedCount());
   }
 
   @Test
@@ -453,11 +470,45 @@ class HandshakeVersionTest {
     deliver(a, "a", "b", bIn);
     assertEquals(OptionalInt.of(3), a.protocolVersion("b"));
     // b is replaced by an upgraded node on the same id; a's connection breaks and its next one
-    // negotiates version 4 instead of staying on the legacy hello.
+    // negotiates the newest version instead of staying on the legacy hello.
     old.close();
     bIn.clear();
     transport("b", Versions.SUPPORTED, bIn);
     deliver(a, "a", "b", bIn);
-    await(() -> a.protocolVersion("b").equals(OptionalInt.of(4)), "version 4 to the new b");
+    await(
+        () -> a.protocolVersion("b").equals(OptionalInt.of(Handshake.MAX_VERSION)),
+        "the newest version to the new b");
+  }
+
+  /** Sends AppendEntries replies reporting feature version 2 until one arrives. */
+  static Message.AppendResponse deliverReply(
+      PeerTransport from, String self, String to, List<Message> inbox) throws InterruptedException {
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    while (inbox.isEmpty() && System.nanoTime() < deadline) {
+      from.send(new Message.AppendResponse(self, to, 1, true, 5, 0, 0, 0, 1, 2));
+      Thread.sleep(20);
+    }
+    assertFalse(inbox.isEmpty(), self + " reached " + to);
+    return (Message.AppendResponse) inbox.get(0);
+  }
+
+  @Test
+  void aFeatureVersionCrossesOnlyAConnectionThatCarriesIt() throws Exception {
+    List<Message> aIn = new CopyOnWriteArrayList<>();
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    List<Message> pIn = new CopyOnWriteArrayList<>();
+    PeerTransport a = transport("a", Versions.SUPPORTED, aIn);
+    PeerTransport b = transport("b", Versions.SUPPORTED, bIn);
+    PeerTransport p = transport("p", PREVIOUS, pIn);
+    // Between two nodes of this release the reply carries the sender's version.
+    assertEquals(2, deliverReply(b, "b", "a", aIn).features());
+    assertEquals(OptionalInt.of(5), b.protocolVersion("a"));
+    // To and from the previous release the field is left out, and the reply reads as the base
+    // version, as one from a node of that release would.
+    aIn.clear();
+    assertEquals(1, deliverReply(a, "a", "p", pIn).features());
+    assertEquals(1, deliverReply(p, "p", "a", aIn).features());
+    assertEquals(OptionalInt.of(4), a.protocolVersion("p"));
+    assertEquals(0, a.rejectedCount() + b.rejectedCount() + p.rejectedCount());
   }
 }

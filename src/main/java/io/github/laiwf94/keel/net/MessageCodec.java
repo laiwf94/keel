@@ -5,6 +5,7 @@ import io.github.laiwf94.keel.codec.ByteWriter;
 import io.github.laiwf94.keel.codec.CodecException;
 import io.github.laiwf94.keel.raft.Codec;
 import io.github.laiwf94.keel.raft.Entry;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Message;
 import io.github.laiwf94.keel.raft.Message.AppendRequest;
 import io.github.laiwf94.keel.raft.Message.AppendResponse;
@@ -24,6 +25,12 @@ import java.util.List;
  * Binary encoding of Raft messages. Every field read from the wire is bounds-checked, and the
  * message records validate the rest, so malformed input ends in a {@link CodecException} and never
  * in an unchecked exception or a large allocation.
+ *
+ * <p>A connection carries messages in the peer protocol version its {@linkplain Handshake
+ * handshake} chose. Versions 3 and 4 have the same layout. Version {@value #FEATURES_VERSION} adds
+ * {@code features} at the end of an AppendEntries reply; on an older connection it is left out, and
+ * a reply read from one counts as {@link Feature#BASE}, so a node from before feature versions
+ * holds the cluster at the base version until it is upgraded.
  */
 public final class MessageCodec {
   private static final int VOTE_REQUEST = 1;
@@ -36,12 +43,22 @@ public final class MessageCodec {
   private static final int READ_INDEX_REQUEST = 8;
   private static final int READ_INDEX_RESPONSE = 9;
 
+  /** The first protocol version whose AppendEntries reply carries the sender's feature version. */
+  static final int FEATURES_VERSION = 5;
+
   /** Most entries accepted in one AppendEntries message. */
   public static final int MAX_ENTRIES = 100_000;
 
   private MessageCodec() {}
 
+  /** Encodes {@code m} in the newest protocol version this release speaks. */
   public static byte[] encode(Message m) {
+    return encode(m, Handshake.MAX_VERSION);
+  }
+
+  /** Encodes {@code m} for a connection in protocol {@code version}. */
+  public static byte[] encode(Message m, int version) {
+    checkVersion(version);
     ByteWriter w = new ByteWriter(64);
     switch (m) {
       case VoteRequest v -> {
@@ -66,6 +83,9 @@ public final class MessageCodec {
         header(w, APPEND_RESPONSE, m);
         w.writeBoolean(a.success()).writeLong(a.matchIndex()).writeLong(a.rejectedIndex());
         w.writeLong(a.conflictIndex()).writeLong(a.conflictTerm()).writeLong(a.seq());
+        if (version >= FEATURES_VERSION) {
+          w.writeInt(a.features());
+        }
       }
       case SnapshotRequest s -> {
         header(w, SNAPSHOT_REQUEST, m);
@@ -96,7 +116,20 @@ public final class MessageCodec {
     w.writeByte(type).writeString(m.from()).writeString(m.to()).writeLong(m.term());
   }
 
+  private static void checkVersion(int version) {
+    if (version < Handshake.MIN_VERSION || version > Handshake.MAX_VERSION) {
+      throw new IllegalArgumentException("protocol version " + version + " is not spoken here");
+    }
+  }
+
+  /** Decodes a message in the newest protocol version this release speaks. */
   public static Message decode(byte[] bytes) {
+    return decode(bytes, Handshake.MAX_VERSION);
+  }
+
+  /** Decodes a message read from a connection in protocol {@code version}. */
+  public static Message decode(byte[] bytes, int version) {
+    checkVersion(version);
     ByteReader r = new ByteReader(bytes);
     int type = r.readByte();
     String from = r.readString(64);
@@ -133,7 +166,8 @@ public final class MessageCodec {
                     r.readLong(),
                     r.readLong(),
                     r.readLong(),
-                    r.readLong());
+                    r.readLong(),
+                    version >= FEATURES_VERSION ? r.readInt() : Feature.BASE.version());
             case SNAPSHOT_REQUEST -> {
               long seq = r.readLong();
               SnapshotMeta meta = Codec.readSnapshotMeta(r);

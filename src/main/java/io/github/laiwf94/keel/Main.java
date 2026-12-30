@@ -14,6 +14,7 @@ import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftOptions;
 import io.github.laiwf94.keel.server.KeelServer;
@@ -69,6 +70,8 @@ public final class Main {
                                    --disk-high-mark 95%, --disk-low-mark 90%: refuse puts with
                                    507 once the data volume is past the high mark, until it is
                                    under the low one; a share in use or bytes left (2g); off
+                                   --max-feature-version N: hold the cluster at feature version
+                                   N or below, to keep a rollback to an older release possible
         put <key> <value>          write a value (--ttl 30s to make it expire)
         get <key>                  read a value (--consistency linearizable|lease|stale)
         delete <key>               delete a key
@@ -425,7 +428,26 @@ public final class Main {
         KeelServer.Watches.DEFAULTS,
         new RateLimiter.Limits(rate(a, "client"), rate(a, "token")),
         diskMarks(a),
-        join);
+        join,
+        maxFeatureVersion(a));
+  }
+
+  /**
+   * {@code --max-feature-version}: the highest cluster feature version this node reports. Set on
+   * any node, it holds the whole cluster at that version, which keeps a rollback to the release
+   * that wrote it possible.
+   */
+  static int maxFeatureVersion(Args a) throws UsageException {
+    int v = a.integer("max-feature-version", Feature.LATEST);
+    if (v < Feature.BASE.version() || v > Feature.LATEST) {
+      throw new UsageException(
+          "--max-feature-version must be "
+              + Feature.BASE.version()
+              + " to "
+              + Feature.LATEST
+              + " in this release");
+    }
+    return v;
   }
 
   /**

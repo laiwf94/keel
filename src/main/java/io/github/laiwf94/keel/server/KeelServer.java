@@ -8,6 +8,7 @@ import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
 import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
@@ -60,6 +61,8 @@ public final class KeelServer implements AutoCloseable {
    *     with 507, and how far it must drain before they are taken again
    * @param join for a node started outside the cluster, how it asks to be let in; empty for a
    *     founding node, or one an operator adds with {@code POST /v1/members}
+   * @param maxFeatureVersion the highest {@linkplain Feature feature version} this node reports and
+   *     accepts; {@link Feature#LATEST} unless the cluster is to be held at an older version
    */
   public record Config(
       String id,
@@ -86,7 +89,12 @@ public final class KeelServer implements AutoCloseable {
       Watches watches,
       RateLimiter.Limits rateLimits,
       DiskWatermark.Marks diskMarks,
-      Optional<Join> join) {}
+      Optional<Join> join,
+      int maxFeatureVersion) {
+    public Config {
+      Feature.validate(maxFeatureVersion);
+    }
+  }
 
   /**
    * How a node that starts outside the cluster joins it through {@code POST /v1/join}.
@@ -133,12 +141,16 @@ public final class KeelServer implements AutoCloseable {
   private final Optional<TlsReloader> tlsReloader;
   private final Optional<Joiner> joiner;
   private final TtlSweeper sweeper;
+  private final FeatureGate featureGate;
   private final Log log;
   private final Duration handoffTimeout;
   private boolean closed;
 
   /** How often a leader checks for keys whose TTL has run out. */
   static final Duration TTL_SWEEP_INTERVAL = Duration.ofMillis(100);
+
+  /** How often a leader checks whether every member supports a higher feature version. */
+  static final Duration FEATURE_CHECK_INTERVAL = Duration.ofMillis(500);
 
   private KeelServer(
       FileStorage storage,
@@ -148,6 +160,7 @@ public final class KeelServer implements AutoCloseable {
       Optional<TlsReloader> tlsReloader,
       Optional<Joiner> joiner,
       TtlSweeper sweeper,
+      FeatureGate featureGate,
       Log log,
       Duration handoffTimeout) {
     this.storage = storage;
@@ -157,6 +170,7 @@ public final class KeelServer implements AutoCloseable {
     this.tlsReloader = tlsReloader;
     this.joiner = joiner;
     this.sweeper = sweeper;
+    this.featureGate = featureGate;
     this.log = log;
     this.handoffTimeout = handoffTimeout;
   }
@@ -356,7 +370,8 @@ public final class KeelServer implements AutoCloseable {
           new KvMachine(
               c.sessionTimeoutMs(),
               c.maxSessions(),
-              new WatchHub(c.watches().historyChanges(), c.watches().historyBytes()));
+              new WatchHub(c.watches().historyChanges(), c.watches().historyBytes()),
+              c.maxFeatureVersion());
       loop =
           new NodeLoop(
               c.id(),
@@ -370,6 +385,7 @@ public final class KeelServer implements AutoCloseable {
               log,
               metrics,
               onFatal);
+      loop.supportFeatures(c.maxFeatureVersion());
       loopRef.set(loop);
       HttpApi http =
           new HttpApi(
@@ -391,6 +407,8 @@ public final class KeelServer implements AutoCloseable {
                   DiskWatermark.forDirectory(c.dataDir(), c.diskMarks(), log)));
       TtlSweeper sweeper =
           new TtlSweeper(loop, kv, Clock.systemUTC(), TTL_SWEEP_INTERVAL, log, metrics);
+      FeatureGate featureGate =
+          new FeatureGate(loop, kv, Clock.systemUTC(), FEATURE_CHECK_INTERVAL, log, metrics);
       if (storage.tornBytesDropped() > 0) {
         log.warn("torn_tail", "bytes_dropped", storage.tornBytesDropped());
       }
@@ -411,6 +429,7 @@ public final class KeelServer implements AutoCloseable {
       loop.start();
       http.start();
       sweeper.start();
+      featureGate.start();
       reloader.ifPresent(TlsReloader::start);
       joiner.ifPresent(Joiner::start);
       log.info(
@@ -433,6 +452,7 @@ public final class KeelServer implements AutoCloseable {
           reloader,
           joiner,
           sweeper,
+          featureGate,
           log,
           handoffTimeout(c.raft(), c.loop()));
     } catch (IOException | RuntimeException e) {
@@ -527,6 +547,7 @@ public final class KeelServer implements AutoCloseable {
     joiner.ifPresent(Joiner::close);
     tlsReloader.ifPresent(TlsReloader::close);
     sweeper.close();
+    featureGate.close();
     http.close();
     transport.close();
     loop.close();

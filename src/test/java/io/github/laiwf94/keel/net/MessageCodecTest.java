@@ -9,6 +9,7 @@ import io.github.laiwf94.keel.raft.Codec;
 import io.github.laiwf94.keel.raft.Configuration;
 import io.github.laiwf94.keel.raft.Entry;
 import io.github.laiwf94.keel.raft.EntryType;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.Message;
 import io.github.laiwf94.keel.raft.Message.SnapshotResult;
@@ -60,17 +61,88 @@ class MessageCodecTest {
   }
 
   /**
-   * Every sample pinned to a golden file. A message type without a sample here fails {@link
-   * #everyMessageTypeHasAGoldenFile}.
+   * The samples for protocol version {@value MessageCodec#FEATURES_VERSION} and later: every sample
+   * of {@link #samples()}, then replies that report feature versions above the base one.
+   */
+  static List<Message> featureSamples() {
+    List<Message> out = new java.util.ArrayList<>(samples());
+    out.add(new Message.AppendResponse("b", "a", 3, true, 12, 0, 0, 0, 9, 2));
+    out.add(new Message.AppendResponse("b", "a", 3, false, 0, 4, 2, 1, 9, Integer.MAX_VALUE));
+    return out;
+  }
+
+  /**
+   * Every sample pinned to a golden file, in each protocol version. Versions 3 and 4 share one
+   * layout, pinned under messages/; version 5 under messages/v5/. A message type without a sample
+   * fails {@link #everyMessageTypeHasAGoldenFile}.
    */
   @Test
   void everyMessageMatchesItsGoldenFile() {
     List<Message> samples = samples();
-    for (int i = 0; i < samples.size(); i++) {
-      Message m = samples.get(i);
-      String name = goldenName(i, m);
-      Golden.check(name, MessageCodec.encode(m));
-      assertEquals(m, MessageCodec.decode(Golden.read(name)), name);
+    for (int version : new int[] {3, 4}) {
+      for (int i = 0; i < samples.size(); i++) {
+        Message m = samples.get(i);
+        String name = goldenName(i, m);
+        Golden.check(name, MessageCodec.encode(m, version));
+        assertEquals(m, MessageCodec.decode(Golden.read(name), version), name);
+      }
+    }
+    List<Message> current = featureSamples();
+    for (int i = 0; i < current.size(); i++) {
+      Message m = current.get(i);
+      String name = "messages/v5/" + goldenName(i, m).substring("messages/".length());
+      Golden.check(name, MessageCodec.encode(m, 5));
+      assertEquals(m, MessageCodec.decode(Golden.read(name), 5), name);
+    }
+  }
+
+  @Test
+  void onlyTheAppendReplyDiffersBetweenVersionFourAndFive() {
+    for (Message m : samples()) {
+      byte[] v4 = MessageCodec.encode(m, 4);
+      byte[] v5 = MessageCodec.encode(m, 5);
+      if (m instanceof Message.AppendResponse) {
+        assertEquals(v4.length + 4, v5.length, m.toString());
+        assertEquals(m, MessageCodec.decode(v4, 4));
+        assertThrows(CodecException.class, () -> MessageCodec.decode(v4, 5));
+        assertThrows(CodecException.class, () -> MessageCodec.decode(v5, 4));
+      } else {
+        org.junit.jupiter.api.Assertions.assertArrayEquals(v4, v5, m.toString());
+      }
+    }
+  }
+
+  @Test
+  void aFeatureVersionSentOnAnOlderConnectionArrivesAsTheBaseVersion() {
+    Message.AppendResponse sent = new Message.AppendResponse("b", "a", 3, true, 12, 0, 0, 0, 9, 2);
+    Message.AppendResponse got =
+        (Message.AppendResponse) MessageCodec.decode(MessageCodec.encode(sent, 4), 4);
+    assertEquals(Feature.BASE.version(), got.features());
+    assertEquals(new Message.AppendResponse("b", "a", 3, true, 12, 0, 0, 0, 9), got);
+    assertEquals(sent, MessageCodec.decode(MessageCodec.encode(sent, 5), 5));
+    assertEquals(sent, MessageCodec.decode(MessageCodec.encode(sent)));
+  }
+
+  @Test
+  void aFeatureVersionBelowOneIsRefused() {
+    byte[] b = MessageCodec.encode(new Message.AppendResponse("b", "a", 3, true, 12, 0, 0, 0, 9));
+    for (int bad : new int[] {0, -1, Integer.MIN_VALUE}) {
+      byte[] f = b.clone();
+      java.nio.ByteBuffer.wrap(f).putInt(f.length - 4, bad);
+      assertThrows(CodecException.class, () -> MessageCodec.decode(f));
+    }
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new Message.AppendResponse("b", "a", 3, true, 12, 0, 0, 0, 9, 0));
+  }
+
+  @Test
+  void versionsThisReleaseDoesNotSpeakAreRefused() {
+    Message m = samples().get(0);
+    for (int bad : new int[] {2, Handshake.MAX_VERSION + 1}) {
+      assertThrows(IllegalArgumentException.class, () -> MessageCodec.encode(m, bad));
+      assertThrows(
+          IllegalArgumentException.class, () -> MessageCodec.decode(MessageCodec.encode(m), bad));
     }
   }
 
@@ -92,14 +164,14 @@ class MessageCodecTest {
 
   @Test
   void everyMessageRoundTrips() {
-    for (Message m : samples()) {
+    for (Message m : featureSamples()) {
       assertEquals(m, MessageCodec.decode(MessageCodec.encode(m)));
     }
   }
 
   @Test
   void everyTruncationIsRejected() {
-    for (Message m : samples()) {
+    for (Message m : featureSamples()) {
       byte[] b = MessageCodec.encode(m);
       for (int cut = 0; cut < b.length; cut++) {
         byte[] t = Arrays.copyOf(b, cut);

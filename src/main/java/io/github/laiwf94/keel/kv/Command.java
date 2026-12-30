@@ -3,6 +3,7 @@ package io.github.laiwf94.keel.kv;
 import io.github.laiwf94.keel.codec.ByteReader;
 import io.github.laiwf94.keel.codec.ByteWriter;
 import io.github.laiwf94.keel.codec.CodecException;
+import io.github.laiwf94.keel.raft.Feature;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -19,7 +20,9 @@ import java.util.Set;
  * <p>A put with a time to live is its own op, {@code PUT_TTL}, so the encoding of a plain {@code
  * PUT} is unchanged and logs written before TTLs still decode. {@code EXPIRE} carries no key: the
  * leader proposes it to move the replicated clock forward and remove up to {@link #maxExpired()}
- * expired keys.
+ * expired keys. {@code FEATURE} carries no key either: the leader proposes it to raise the
+ * cluster's {@linkplain Feature feature version} once every member supports the new version, and
+ * since the op itself is new in {@link Feature#FEATURE_VERSION}, it is proposed only then.
  *
  * <p>{@code TXN} is a transaction on several keys: a list of {@link Compare} clauses on the keys'
  * versions and values, and a list of {@link Mutation}s, puts and deletes, that apply together, all
@@ -39,7 +42,8 @@ public final class Command {
     DELETE(3),
     PUT_TTL(4),
     EXPIRE(5),
-    TXN(6);
+    TXN(6),
+    FEATURE(7);
 
     private final int code;
 
@@ -318,7 +322,8 @@ public final class Command {
   private final String key;
   private final byte[] value;
   private final long expectedVersion;
-  // For PUT_TTL the time to live in milliseconds; for EXPIRE the most keys to remove; else 0.
+  // For PUT_TTL the time to live in milliseconds; for EXPIRE the most keys to remove; for FEATURE
+  // the feature version; else 0.
   private final long extra;
   // For TXN the clauses and the writes; empty for every other op.
   private final List<Compare> compares;
@@ -376,9 +381,16 @@ public final class Command {
       throw new IllegalArgumentException(
           "an expiry sweep removes 1 to " + MAX_EXPIRED_PER_COMMAND + " keys");
     }
+    if (op == Op.FEATURE
+        && (extra < Feature.FEATURE_VERSION.version() || extra > Integer.MAX_VALUE)) {
+      throw new IllegalArgumentException(
+          "a feature version command raises the version to "
+              + Feature.FEATURE_VERSION.version()
+              + " or more");
+    }
     if (op == Op.TXN) {
       validateTxn(compares, mutations);
-    } else if (op != Op.REGISTER && op != Op.EXPIRE) {
+    } else if (op != Op.REGISTER && op != Op.EXPIRE && op != Op.FEATURE) {
       validateKey(key);
     }
     if (value.length > MAX_VALUE_BYTES) {
@@ -476,6 +488,14 @@ public final class Command {
   }
 
   /**
+   * Raises the cluster's feature version to {@code version}, which must be at least {@link
+   * Feature#FEATURE_VERSION}. Applying it never lowers the version.
+   */
+  public static Command feature(long timestamp, int version) {
+    return new Command(Op.FEATURE, timestamp, 0, 0, "", new byte[0], ANY_VERSION, version);
+  }
+
+  /**
    * A transaction: if every clause in {@code compares} holds, every write in {@code mutations}
    * applies, all at this entry's index; otherwise nothing changes. A key may be written at most
    * once. Clauses see the store as it was before the transaction.
@@ -566,6 +586,11 @@ public final class Command {
     return op == Op.EXPIRE ? (int) extra : 0;
   }
 
+  /** The feature version a {@code FEATURE} raises the cluster to; 0 for every other op. */
+  public int featureVersion() {
+    return op == Op.FEATURE ? (int) extra : 0;
+  }
+
   /** The clauses of a {@code TXN}; empty for every other op. */
   public List<Compare> compares() {
     return compares;
@@ -581,7 +606,7 @@ public final class Command {
     w.writeByte(op.code).writeLong(timestamp);
     if (op == Op.TXN) {
       encodeTxn(w);
-    } else if (op == Op.EXPIRE) {
+    } else if (op == Op.EXPIRE || op == Op.FEATURE) {
       w.writeInt((int) extra);
     } else if (op != Op.REGISTER) {
       w.writeLong(clientId).writeLong(seq).writeString(key).writeLong(expectedVersion);
@@ -665,6 +690,8 @@ public final class Command {
         c = decodeTxn(ts, r);
       } else if (op == Op.EXPIRE) {
         c = expire(ts, r.readInt());
+      } else if (op == Op.FEATURE) {
+        c = feature(ts, r.readInt());
       } else {
         long client = r.readLong();
         long seq = r.readLong();

@@ -97,7 +97,8 @@ public sealed interface Message {
   /**
    * Reply to AppendEntries. On success {@code matchIndex} is the last index known to match the
    * leader. On failure {@code rejectedIndex} is the prevLogIndex that did not match, and {@code
-   * conflictIndex}/{@code conflictTerm} let the leader skip a whole term at once.
+   * conflictIndex}/{@code conflictTerm} let the leader skip a whole term at once. {@code features}
+   * is the highest {@linkplain Feature feature version} the sender supports.
    */
   record AppendResponse(
       String from,
@@ -108,11 +109,37 @@ public sealed interface Message {
       long rejectedIndex,
       long conflictIndex,
       long conflictTerm,
-      long seq)
+      long seq,
+      int features)
       implements Message {
     public AppendResponse {
       check(from, to, term);
       nonNegative(matchIndex, rejectedIndex, conflictIndex, conflictTerm, seq);
+      Feature.validate(features);
+    }
+
+    /** A reply from a node that does not report features, which counts as {@link Feature#BASE}. */
+    public AppendResponse(
+        String from,
+        String to,
+        long term,
+        boolean success,
+        long matchIndex,
+        long rejectedIndex,
+        long conflictIndex,
+        long conflictTerm,
+        long seq) {
+      this(
+          from,
+          to,
+          term,
+          success,
+          matchIndex,
+          rejectedIndex,
+          conflictIndex,
+          conflictTerm,
+          seq,
+          Feature.BASE.version());
     }
   }
 

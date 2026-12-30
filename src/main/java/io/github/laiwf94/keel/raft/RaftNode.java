@@ -67,6 +67,8 @@ public final class RaftNode {
     boolean snapshotDoneSent;
     long snapshotRewound = -1;
     int snapshotElapsed;
+    // The highest feature version the follower reported in this term, or 0 before it replied.
+    int features;
 
     Progress(long next) {
       this.next = next;
@@ -78,6 +80,7 @@ public final class RaftNode {
   private final Storage storage;
   private final Random random;
   private Observer observer = Observer.NONE;
+  private int maxFeatureVersion = Feature.LATEST;
   private final RaftLog log;
 
   private long term;
@@ -216,6 +219,41 @@ public final class RaftNode {
 
     /** On a leader: the commit index rose to {@code index}, now stored on a quorum. */
     default void committed(long index) {}
+  }
+
+  /**
+   * Sets the highest {@linkplain Feature feature version} this node reports to its leaders; {@link
+   * Feature#LATEST} by default. Tests set it to stand in for an older or newer release.
+   */
+  public void supportFeatures(int version) {
+    this.maxFeatureVersion = Feature.validate(version);
+  }
+
+  /** The highest feature version this node reports to its leaders. */
+  public int maxFeatureVersion() {
+    return maxFeatureVersion;
+  }
+
+  /**
+   * On a leader, the highest feature version every member of the configuration supports: the least
+   * of this node's own and what each follower and learner last reported in this term, where one
+   * that has not replied yet counts as {@link Feature#BASE}. 0 unless this node leads. The cluster
+   * may be raised to this version, never past it.
+   */
+  public int clusterFeatureSupport() {
+    if (role != Role.LEADER) {
+      return 0;
+    }
+    int least = maxFeatureVersion;
+    for (String member : config().ids()) {
+      if (member.equals(id)) {
+        continue;
+      }
+      Progress pr = progress.get(member);
+      int reported = pr == null || pr.features == 0 ? Feature.BASE.version() : pr.features;
+      least = Math.min(least, reported);
+    }
+    return least;
   }
 
   /** Sets who is told about replication progress; {@link Observer#NONE} by default. */
@@ -558,7 +596,7 @@ public final class RaftNode {
     } else if (m.term() < term) {
       // A stale leader or pre-candidate learns the newer term from the reply.
       if (m instanceof AppendRequest || m instanceof SnapshotRequest) {
-        send(new AppendResponse(id, m.from(), term, false, 0, 0, 0, 0, 0));
+        send(new AppendResponse(id, m.from(), term, false, 0, 0, 0, 0, 0, maxFeatureVersion));
       } else if (m instanceof VoteRequest vr && vr.preVote()) {
         send(new VoteResponse(id, m.from(), term, false, true));
       } else if (m instanceof ReadIndexRequest rq) {
@@ -878,7 +916,9 @@ public final class RaftNode {
     long prev = ar.prevLogIndex();
     if (prev < log.snapshot().index()) {
       // Everything up to our commit index is committed and therefore matches the leader.
-      send(new AppendResponse(id, ar.from(), term, true, commitIndex, 0, 0, 0, ar.seq()));
+      send(
+          new AppendResponse(
+              id, ar.from(), term, true, commitIndex, 0, 0, 0, ar.seq(), maxFeatureVersion));
       return;
     }
     if (log.matches(prev, ar.prevLogTerm())) {
@@ -888,7 +928,9 @@ public final class RaftNode {
       }
       long lastNew = prev + ar.entries().size();
       commitIndex = Math.max(commitIndex, Math.min(ar.leaderCommit(), lastNew));
-      send(new AppendResponse(id, ar.from(), term, true, lastNew, 0, 0, 0, ar.seq()));
+      send(
+          new AppendResponse(
+              id, ar.from(), term, true, lastNew, 0, 0, 0, ar.seq(), maxFeatureVersion));
       return;
     }
     // Tell the leader where to retry: past our end, or the start of the conflicting term.
@@ -903,7 +945,16 @@ public final class RaftNode {
     }
     send(
         new AppendResponse(
-            id, ar.from(), term, false, 0, prev, conflictIndex, conflictTerm, ar.seq()));
+            id,
+            ar.from(),
+            term,
+            false,
+            0,
+            prev,
+            conflictIndex,
+            conflictTerm,
+            ar.seq(),
+            maxFeatureVersion));
   }
 
   private void handleAppendResponse(AppendResponse ar) {
@@ -912,6 +963,8 @@ public final class RaftNode {
       return;
     }
     recentlyActive.add(ar.from());
+    // The latest report wins, so a follower rolled back to an older release lowers it again.
+    pr.features = ar.features();
     if (ar.seq() > pr.ackedSeq) {
       pr.ackedSeq = ar.seq();
       advanceReads();

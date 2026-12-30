@@ -292,7 +292,7 @@ public final class PeerTransport implements AutoCloseable {
       s.setSoTimeout((int) opts.idleTimeout().toMillis());
       FrameReader frames = new FrameReader(in, session.key(), opts.maxFrameBytes());
       while (!closed) {
-        Message m = MessageCodec.decode(frames.next());
+        Message m = MessageCodec.decode(frames.next(), layout(session.version()));
         // The peer may only speak for itself, and only to us.
         if (!m.from().equals(session.peerId()) || !m.to().equals(selfId)) {
           throw new IOException("misaddressed message from " + session.peerId());
@@ -313,6 +313,15 @@ public final class PeerTransport implements AutoCloseable {
       }
       inboundSlots.release();
     }
+  }
+
+  /**
+   * The message layout for a connection in protocol {@code version}: the version itself, or this
+   * release's newest for a version above it, which only a transport that {@linkplain #useVersions
+   * stands in for a newer release} can agree on.
+   */
+  private static int layout(int version) {
+    return Math.min(version, Handshake.MAX_VERSION);
   }
 
   private void countSecret(Handshake.Session session) {
@@ -394,6 +403,8 @@ public final class PeerTransport implements AutoCloseable {
     final Thread thread;
     Socket socket;
     FrameWriter writer;
+    // The message layout of the current connection's protocol version.
+    int version;
     long backoffMs;
     // Set after a peer closed the connection on the negotiating hello, so the next attempt sends
     // the legacy hello that a node from before negotiation reads. Cleared by that attempt either
@@ -418,7 +429,7 @@ public final class PeerTransport implements AutoCloseable {
         try {
           FrameWriter w = connection();
           for (Message m : batch) {
-            w.write(MessageCodec.encode(m));
+            w.write(MessageCodec.encode(m, version));
           }
           w.flush();
           sent.addAndGet(batch.size());
@@ -473,6 +484,7 @@ public final class PeerTransport implements AutoCloseable {
         legacyNext = false;
         countSecret(session);
         outboundVersions.put(id, session.version());
+        version = layout(session.version());
         socket = s;
         writer = new FrameWriter(out, session.key());
         return writer;

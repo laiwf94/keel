@@ -1799,6 +1799,8 @@ public final class HttpApi implements AutoCloseable {
     m.put("applied_index", s.appliedIndex());
     m.put("last_index", s.lastIndex());
     m.put("snapshot_index", s.snapshotIndex());
+    m.put("feature_version", kv.featureVersion());
+    m.put("max_feature_version", kv.maxFeatureVersion());
     m.put("members", membersJson());
     return m;
   }
