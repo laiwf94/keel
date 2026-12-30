@@ -192,6 +192,14 @@ public final class PeerTransport implements AutoCloseable {
     return v == null ? OptionalInt.empty() : OptionalInt.of(v);
   }
 
+  /**
+   * The protocol version of this node's current connection to each peer it is connected to, by peer
+   * id. During a rolling upgrade this shows which peers are still on the previous release.
+   */
+  public Map<String, Integer> protocolVersions() {
+    return Map.copyOf(outboundVersions);
+  }
+
   public void start() {
     acceptor = Thread.ofVirtual().name("keel-peer-accept").start(this::acceptLoop);
   }

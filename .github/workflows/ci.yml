@@ -220,6 +220,25 @@ jobs:
       - name: Backup, verify and restore runbook
         run: scripts/runbook-test.sh
 
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The previous release is built from its commit.
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      # A three-node cluster of the previous release is upgraded to this one node by node while
+      # four clients write: mixed-version replication both ways, the state file upgraded on open,
+      # the feature version held at 1 until the last old node is gone, and no write failed or lost.
+      - name: Rolling upgrade from the previous release under load
+        run: scripts/upgrade-drill.sh
+
   demo:
     runs-on: ubuntu-latest
     timeout-minutes: 20

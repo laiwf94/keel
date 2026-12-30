@@ -141,19 +141,23 @@ class FailureTest {
     }
   }
 
+  /** The text of a node's {@code /metrics}. */
+  static String metricsBody(LocalCluster c, String id) throws Exception {
+    try (HttpClient http = HttpClient.newHttpClient()) {
+      return http.send(
+              HttpRequest.newBuilder(URI.create(c.url(id) + "/metrics")).build(),
+              HttpResponse.BodyHandlers.ofString())
+          .body();
+    }
+  }
+
   /** A counter or gauge from a node's {@code /metrics}. */
   static long metric(LocalCluster c, String id, String name) throws Exception {
-    try (HttpClient http = HttpClient.newHttpClient()) {
-      String body =
-          http.send(
-                  HttpRequest.newBuilder(URI.create(c.url(id) + "/metrics")).build(),
-                  HttpResponse.BodyHandlers.ofString())
-              .body();
-      java.util.regex.Matcher m =
-          java.util.regex.Pattern.compile("(?m)^" + name + " (\\d+)$").matcher(body);
-      assertTrue(m.find(), name + " missing from " + body);
-      return Long.parseLong(m.group(1));
-    }
+    String body = metricsBody(c, id);
+    java.util.regex.Matcher m =
+        java.util.regex.Pattern.compile("(?m)^" + name + " (\\d+)$").matcher(body);
+    assertTrue(m.find(), name + " missing from " + body);
+    return Long.parseLong(m.group(1));
   }
 
   /**
@@ -196,6 +200,21 @@ class FailureTest {
       for (String id : ids) {
         assertEquals(0, metric(c, id, "keel_peer_next_secret_handshakes_total"), id);
       }
+      // The leader dials every follower, and /metrics shows the version each connection chose.
+      String dialer = c.leaderId();
+      await(
+          () -> {
+            try {
+              String body = metricsBody(c, dialer);
+              return ids.stream()
+                  .filter(id -> !id.equals(dialer))
+                  .allMatch(
+                      id -> body.contains("keel_peer_protocol_version{peer=\"" + id + "\"} 5\n"));
+            } catch (Exception e) {
+              return false;
+            }
+          },
+          dialer + " to report protocol version 5 to each follower");
       // Stage two: each node in turn drops the old secret. The first to do so is reached by the
       // leader with its second secret, and the metric shows it. (Followers do not talk to each
       // other, so only the leader is sure to have dialed or been dialed.)

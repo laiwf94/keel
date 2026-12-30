@@ -435,6 +435,7 @@ class HandshakeVersionTest {
     assertEquals(OptionalInt.of(3), upgraded.protocolVersion("b"));
     assertEquals(OptionalInt.of(3), old.protocolVersion("a"));
     assertEquals(OptionalInt.empty(), upgraded.protocolVersion("c"));
+    assertEquals(Map.of("b", 3), upgraded.protocolVersions());
   }
 
   @Test
@@ -458,6 +459,8 @@ class HandshakeVersionTest {
     assertEquals(OptionalInt.of(6), b.protocolVersion("c"));
     assertEquals(OptionalInt.of(4), a.protocolVersion("p"));
     assertEquals(OptionalInt.of(4), p.protocolVersion("a"));
+    assertEquals(Map.of("b", 5, "p", 4), a.protocolVersions());
+    assertEquals(Map.of("a", 5, "c", 6), b.protocolVersions());
     assertEquals(0, a.rejectedCount() + b.rejectedCount() + c.rejectedCount() + p.rejectedCount());
   }
 

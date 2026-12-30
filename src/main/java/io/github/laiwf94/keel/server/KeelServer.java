@@ -366,6 +366,11 @@ public final class KeelServer implements AutoCloseable {
           "keel_peer_cluster_mismatch_total",
           "Peer handshakes refused because the other node belongs to a different cluster.",
           t::clusterMismatchCount);
+      metrics.gauges(
+          "keel_peer_protocol_version",
+          "Peer protocol version negotiated on this node's connection to each peer.",
+          "peer",
+          t::protocolVersions);
       KvMachine kv =
           new KvMachine(
               c.sessionTimeoutMs(),
