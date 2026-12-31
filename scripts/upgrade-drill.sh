@@ -4,7 +4,8 @@
 #
 #   1. Builds this release's jar, and the previous release's from git (PREVIOUS_REF, by default the
 #      last commit of week 7, the release before versioned wire and disk formats), unless
-#      PREVIOUS_JAR names a jar to use instead. A built previous jar is kept in build/upgrade-drill/.
+#      PREVIOUS_JAR names a jar to use instead; see scripts/previous-jar.sh, which keeps a built jar
+#      in build/upgrade-drill/.
 #   2. Starts n1 (--bootstrap), n2 and n3 (--join) on the previous release, and four clients that
 #      write unique keys through the whole drill and record every acknowledged write.
 #   3. Stops n3 with SIGTERM and starts this release on its data directory, so the cluster runs
@@ -22,7 +23,6 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 jar=$repo/build/libs/keel-0.1.0.jar
-previous_ref=${PREVIOUS_REF:-e959b1d}
 work=$(mktemp -d)
 logs=$work/logs
 declare -A pids=() modes=()
@@ -43,7 +43,6 @@ cleanup() {
       tail -n 20 "$f" >&2
     done
   fi
-  if [[ -n ${worktree:-} ]]; then git -C "$repo" worktree remove --force "$worktree" 2>/dev/null; fi
   if [[ ${KEEP:-} == 1 ]]; then echo "kept $work"; else rm -rf "$work"; fi
   exit "$code"
 }
@@ -203,24 +202,7 @@ done
 say "building this release's jar"
 (cd "$repo" && ./gradlew -q jar)
 [[ -f $jar ]] || fail "no $jar"
-if [[ -n ${PREVIOUS_JAR:-} ]]; then
-  previous_jar=$PREVIOUS_JAR
-  [[ -f $previous_jar ]] || fail "no $previous_jar"
-else
-  sha=$(git -C "$repo" rev-parse --verify "$previous_ref^{commit}") ||
-    fail "$previous_ref is not a commit here; fetch the history or set PREVIOUS_JAR"
-  previous_jar=$repo/build/upgrade-drill/keel-$sha.jar
-  if [[ ! -f $previous_jar ]]; then
-    say "building the previous release's jar from $previous_ref ($sha)"
-    worktree=$work/previous
-    git -C "$repo" worktree add --detach -q "$worktree" "$sha"
-    (cd "$worktree" && ./gradlew -q jar)
-    mkdir -p "$repo/build/upgrade-drill"
-    cp "$worktree"/build/libs/keel-*.jar "$previous_jar"
-    git -C "$repo" worktree remove --force "$worktree"
-    worktree=
-  fi
-fi
+previous_jar=$("$repo/scripts/previous-jar.sh") || fail "no jar of the previous release"
 cmp -s "$jar" "$previous_jar" && fail "the previous release's jar is this release's"
 echo "previous release: $previous_jar"
 

@@ -66,8 +66,9 @@ tasks.withType<JavaCompile>().configureEach {
 
 tasks.test {
     useJUnitPlatform {
-        // Tests that need gigabytes of disk; see largeTest.
-        excludeTags("large")
+        // Tests that need gigabytes of disk; see largeTest. Tests that need the previous release's
+        // jar, built from git history; see upgradeTest.
+        excludeTags("large", "upgrade")
     }
     maxHeapSize = "1g"
     // GC pauses and safepoints of the test JVM, so a test that fails on an unexpected election can
@@ -104,6 +105,29 @@ tasks.register<Test>("largeTest") {
     testLogging {
         events("passed", "failed")
         showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+// Tests tagged "upgrade": nodes of the previous release and this one in one cluster. The previous
+// release's jar comes from scripts/previous-jar.sh (built from git, or PREVIOUS_JAR), so this needs
+// the commit in the local history.
+tasks.register<Test>("upgradeTest") {
+    description = "Runs the tests that mix the previous release with this one."
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform {
+        includeTags("upgrade")
+    }
+    maxHeapSize = "1g"
+    // Run when the test JVM starts, not when the build is configured.
+    val previousJar = providers.exec {
+        commandLine(layout.projectDirectory.file("scripts/previous-jar.sh").asFile.absolutePath)
+    }.standardOutput.asText.map { it.trim() }
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dkeel.previous.jar=${previousJar.get()}") })
+    testLogging {
+        events("passed", "failed")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }

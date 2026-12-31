@@ -420,6 +420,7 @@ sudo NODE_CPU_QUOTA=0.3 CLIENT_CPUS=2 WARMUP=20s TARGET=all bench/linux/run.sh 5
 scripts/verify-commits.sh                           # run the gate on every commit
 scripts/runbook-test.sh                             # run docs/OPERATIONS.md against a local cluster
 scripts/upgrade-drill.sh                            # upgrade a loaded cluster from the previous release node by node
+./gradlew upgradeTest                               # previous-release and new nodes in one cluster, history checked
 examples/backup-demo.sh                             # back up, destroy, restore and join on compose
 ```
 

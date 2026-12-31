@@ -238,6 +238,11 @@ jobs:
       # the feature version held at 1 until the last old node is gone, and no write failed or lost.
       - name: Rolling upgrade from the previous release under load
         run: scripts/upgrade-drill.sh
+      # Five clients against a cluster of separate JVMs: two previous-release nodes and one new,
+      # leadership both ways and a killed old leader, then upgraded in place node by node. The
+      # whole history must pass the linearizability checker.
+      - name: Mixed-version nodes under the linearizability checker
+        run: ./gradlew upgradeTest
 
   demo:
     runs-on: ubuntu-latest

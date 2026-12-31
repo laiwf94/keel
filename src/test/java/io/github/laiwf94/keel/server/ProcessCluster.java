@@ -30,6 +30,8 @@ final class ProcessCluster implements AutoCloseable {
   final HttpClient http = HttpClient.newHttpClient();
   // Flags added to every node's command line.
   final List<String> extraArgs = new ArrayList<>();
+  // Nodes that run another release: the jar each is started from instead of the test classpath.
+  final Map<String, Path> jars = new LinkedHashMap<>();
   private final String members;
 
   ProcessCluster(Path root, int n) throws IOException {
@@ -58,6 +60,16 @@ final class ProcessCluster implements AutoCloseable {
     ProcessBuilder pb =
         new ProcessBuilder(
             java, "-cp", System.getProperty("java.class.path"), "io.github.laiwf94.keel.Main");
+    pb.command().addAll(args);
+    pb.redirectErrorStream(true);
+    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
+    return pb.start();
+  }
+
+  /** Starts {@code java -jar <jar> <args>} in a JVM of its own, logging to {@code log}. */
+  static Process jar(Path jar, Path log, List<String> args) throws IOException {
+    String java = ProcessHandle.current().info().command().orElse("java");
+    ProcessBuilder pb = new ProcessBuilder(java, "-jar", jar.toString());
     pb.command().addAll(args);
     pb.redirectErrorStream(true);
     pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
@@ -103,9 +115,38 @@ final class ProcessCluster implements AutoCloseable {
                 "--snapshot-every",
                 "200"));
     args.addAll(extraArgs);
-    Process proc = main(logFile(id), args);
+    Path jar = jars.get(id);
+    Process proc = jar == null ? main(logFile(id), args) : jar(jar, logFile(id), args);
     procs.put(id, proc);
     return proc;
+  }
+
+  /** Stops a node as a service manager would: SIGTERM, then a wait of up to 30 s for it to exit. */
+  void stop(String id) throws InterruptedException {
+    Process p = procs.get(id);
+    p.destroy();
+    if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+      p.destroyForcibly().waitFor();
+      throw new AssertionError(id + " did not exit within 30 s of SIGTERM");
+    }
+  }
+
+  /** Kills a node with SIGKILL and waits for it to exit. */
+  void kill(String id) throws InterruptedException {
+    procs.get(id).destroyForcibly().waitFor();
+  }
+
+  /** The body of a GET on a node's {@code path}, or empty if the node does not answer. */
+  Optional<String> get(String id, String path) throws InterruptedException {
+    try {
+      HttpResponse<String> r =
+          http.send(
+              HttpRequest.newBuilder(url(id).resolve(path)).timeout(Duration.ofSeconds(2)).build(),
+              HttpResponse.BodyHandlers.ofString());
+      return r.statusCode() == 200 ? Optional.of(r.body()) : Optional.empty();
+    } catch (IOException e) {
+      return Optional.empty();
+    }
   }
 
   Path logFile(String id) {
