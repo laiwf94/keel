@@ -243,6 +243,12 @@ jobs:
       # whole history must pass the linearizability checker.
       - name: Mixed-version nodes under the linearizability checker
         run: ./gradlew upgradeTest
+      # Every sh block of docs/UPGRADES.md, in order, against a loaded three-node cluster of the
+      # previous release: upgrade with the feature version held, roll one node back and forward
+      # again, release the hold, and read back every acknowledged write. Then each failure the
+      # guide lists, with its message.
+      - name: Upgrade guide
+        run: scripts/upgrade-guide-test.sh
 
   demo:
     runs-on: ubuntu-latest
