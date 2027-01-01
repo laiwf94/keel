@@ -13,6 +13,7 @@ import io.github.laiwf94.keel.net.Tls;
 import io.github.laiwf94.keel.obs.Json;
 import io.github.laiwf94.keel.obs.Log;
 import io.github.laiwf94.keel.obs.Metrics;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.replica.Outcome;
@@ -66,7 +67,7 @@ import java.util.regex.Pattern;
  * POST   /v1/sessions        returns a client id for Keel-Client / Keel-Seq [/ Keel-Acked] headers
  * GET    /v1/status
  * GET    /v1/members         POST /v1/members?id=&amp;peer=&amp;client=   DELETE /v1/members/{id}
- * POST   /v1/join?id=&amp;peer=&amp;client=   adds a server as a learner and answers once it votes
+ * POST   /v1/join?id=&amp;peer=&amp;client=&amp;max_feature_version=   adds a server as a learner and answers once it votes
  * POST   /v1/leader[?to=id]  hands leadership to {@code id}, or to the most caught-up voter
  * GET    /v1/backup          streams a backup at a ReadIndex-confirmed index (admin token)
  * GET    /metrics            GET /healthz            GET /readyz
@@ -1683,6 +1684,19 @@ public final class HttpApi implements AutoCloseable {
     return membershipOutcome(ex, await(loop.addServer(learnerFromQuery(ex))));
   }
 
+  /** The {@code max_feature_version} of a join, or {@link Feature#BASE} when it has none. */
+  private static int joinerFeatureVersion(HttpExchange ex) throws BadRequest {
+    String v = query(ex).get("max_feature_version");
+    if (v == null) {
+      return Feature.BASE.version();
+    }
+    try {
+      return Feature.validate(Integer.parseInt(v));
+    } catch (IllegalArgumentException e) {
+      throw new BadRequest(400, "max_feature_version must be a whole number of 1 or more");
+    }
+  }
+
   private static Member learnerFromQuery(HttpExchange ex) throws BadRequest {
     Map<String, String> q = query(ex);
     try {
@@ -1709,9 +1723,16 @@ public final class HttpApi implements AutoCloseable {
    * server's join or a leadership transfer has in progress are waited out the same way. An id that
    * is a member at other addresses gets 409: it belongs to another server, and the caller must pick
    * a new one.
+   *
+   * <p>{@code max_feature_version} is the highest cluster feature version the joining server
+   * supports; a server that leaves it out is of a release from before feature versions and counts
+   * as {@link Feature#BASE}. The leader refuses with 409 to add a server whose version is below the
+   * cluster's, since it would be handed entries and snapshots it cannot read. A server that is
+   * already a member is not checked again.
    */
   private Response join(HttpExchange ex) throws BadRequest {
     Member m = learnerFromQuery(ex);
+    int supports = joinerFeatureVersion(ex);
     long deadline = System.nanoTime() + opts.requestTimeout().toNanos();
     while (true) {
       NodeStatus s = loop.status();
@@ -1738,6 +1759,19 @@ public final class HttpApi implements AutoCloseable {
         }
         waiting = c.voter() ? "its promotion to commit" : "it to catch up and be promoted";
       } else {
+        int cluster = kv.featureVersion();
+        if (supports < cluster) {
+          return Response.error(
+              409,
+              "the cluster is at feature version "
+                  + cluster
+                  + " and "
+                  + m.id()
+                  + " supports versions up to "
+                  + supports
+                  + "; start it with a release that supports version "
+                  + cluster);
+        }
         long leftMs = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
         Outcome o;
         try {

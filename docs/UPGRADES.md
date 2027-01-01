@@ -38,7 +38,7 @@ Each release keeps these rules with the release before it. The tests named here 
 | Where the upgrade is | Going back to the previous release |
 |---|---|
 | The node has not been restarted on this release | Nothing to undo. |
-| This release has opened the node's data directory | Not in place. This release rewrote the `state` file in format 1, and the previous release refuses the directory with `data/n3/state is truncated`. Roll the node back by removing it, deleting its data and joining it again on the previous release: [Roll a node back](#roll-a-node-back). This works only while the cluster's feature version is 1. |
+| This release has opened the node's data directory | Not in place. This release rewrote the `state` file in format 1, and the previous release refuses the directory with `data/n3/state is truncated`. Roll the node back by removing it, deleting its data and joining it again on the previous release: [Roll a node back](#roll-a-node-back). This works only while the cluster's feature version is 1; after that the leader refuses the join. |
 | The cluster's feature version is 2 | No node can go back. The log and the snapshots now hold entries the previous release does not understand. The only way back is a new cluster of the previous release restored from a backup taken before the upgrade, which loses every write made since that backup. |
 
 Never copy a node's old data directory back to roll it back. The node would forget votes it cast and entries it acknowledged, and Raft's guarantees depend on a node never doing that. Join it again empty instead, as below.
@@ -249,7 +249,7 @@ The cluster now runs mixed again, and it can stay that way. To carry on with the
 <!-- upgrade-test: expect_protocol n3 5 n2 -->
 <!-- upgrade-test: expect_feature 1 -->
 
-Never start a node of the previous release against a cluster whose feature version is above 1. This release does not refuse such a node yet ([#102](https://github.com/laiwf94/keel/issues/102)), and the previous release skips the entries it does not know instead of stopping.
+Once the cluster is past feature version 1, a node of the previous release can no longer join: the leader turns it away, with the last message under [When something goes wrong](#when-something-goes-wrong).
 
 ## 5. Finish: release the hold
 
@@ -291,5 +291,6 @@ A node that cannot run on its data or in its cluster stops at once and names the
 | `data/n3/state is truncated` | A node of the previous release was started on a directory this release has opened. The previous release cannot read format 1, and this is how it reports that. Start the node on this release, or roll it back as in [Roll a node back](#roll-a-node-back). |
 | `data/n3/state is in state format version 2, which a newer keel wrote; this release reads versions up to 1. Start the node with the release that wrote it or a later one` | A release newer than this one has opened the directory, so this release cannot go back to it in place. The same message names `log segment` or `snapshot` for those files. Start the node on the newer release, or roll it back by joining it again. |
 | `the cluster is at feature version 2 and this release supports versions up to 1; start the node with a release that supports version 2` | The node's release, or its `--max-feature-version`, is below the cluster's feature version. It stops before applying anything it cannot read, and the rest of the cluster carries on. Start it on a release that supports the cluster's version, without a lower `--max-feature-version`. A hold added after the raise comes too late, because the version never goes down. |
+| `join_refused` with `the cluster is at feature version 2 and n4 supports versions up to 1; start it with a release that supports version 2` | A node joining with `--join` supports less than the cluster's feature version: a node of the previous release, or one started with a lower `--max-feature-version`. The leader does not add it, and it keeps running outside the cluster. Start it on this release instead. |
 
 If a node does not catch up after a restart, the guide's checks show it first: its `applied_index` stays behind the leader's `commit_index`, and the leader's `/readyz` lists it as slow. Stop and don't upgrade the next node until it catches up. An upgraded node that cannot reach an old peer at all shows no `keel_peer_protocol_version` for that peer, and its log shows the failed handshakes. Check that both nodes have the same cluster secret, and that the old node is of the release right before this one.

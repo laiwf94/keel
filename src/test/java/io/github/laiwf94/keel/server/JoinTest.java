@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.laiwf94.keel.client.KeelClient;
 import io.github.laiwf94.keel.net.ClusterId;
 import io.github.laiwf94.keel.raft.Configuration;
+import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import java.io.IOException;
@@ -210,6 +211,74 @@ class JoinTest {
       assertEquals(
           io.github.laiwf94.keel.replica.Outcome.Applied.class,
           n1.loop().removeServer("n9").get(5, TimeUnit.SECONDS).getClass());
+    }
+  }
+
+  /** Waits until {@code id} has applied the cluster's raise to feature version {@code v}. */
+  private static void awaitFeatureVersion(LocalCluster c, String id, int v) throws Exception {
+    String want = "\"feature_version\":" + v + ",";
+    String last = "";
+    try (HttpClient http = HttpClient.newHttpClient()) {
+      for (int i = 0; i < 100; i++) {
+        last =
+            http.send(
+                    HttpRequest.newBuilder(URI.create(c.url(id) + "/v1/status")).build(),
+                    HttpResponse.BodyHandlers.ofString())
+                .body();
+        if (last.contains(want)) {
+          return;
+        }
+        Thread.sleep(50);
+      }
+    }
+    throw new AssertionError(id + " never reached feature version " + v + ": " + last);
+  }
+
+  @Test
+  void aServerBelowTheClustersFeatureVersionCannotJoin() throws Exception {
+    try (LocalCluster c = cluster(tmp, 3)) {
+      c.requestTimeout = Duration.ofMillis(500);
+      KeelServer n1 = start(c, "n1", alone(c, "n1"));
+      c.awaitLeader();
+      awaitFeatureVersion(c, "n1", Feature.LATEST);
+
+      // A server of a release from before feature versions sends no version, and counts as 1.
+      String n9 = "?id=n9&peer=127.0.0.1:1&client=127.0.0.1:2";
+      String refused =
+          "the cluster is at feature version "
+              + Feature.LATEST
+              + " and n9 supports versions up to 1; start it with a release that supports version "
+              + Feature.LATEST;
+      for (String q : List.of(n9, n9 + "&max_feature_version=1")) {
+        HttpResponse<String> r = post(c, "n1", q, ADMIN);
+        assertEquals(409, r.statusCode(), r.body());
+        assertTrue(r.body().contains(refused), r.body());
+      }
+      for (String bad : List.of("0", "-1", "two")) {
+        HttpResponse<String> r = post(c, "n1", n9 + "&max_feature_version=" + bad, ADMIN);
+        assertEquals(400, r.statusCode(), r.body());
+      }
+      assertEquals(List.of("n1"), n1.loop().status().config().ids());
+      // A server that supports the cluster's version is added, and waits to catch up.
+      HttpResponse<String> r = post(c, "n1", n9 + "&max_feature_version=" + Feature.LATEST, ADMIN);
+      assertEquals(202, r.statusCode(), r.body());
+      assertEquals(List.of("n1", "n9"), n1.loop().status().config().ids());
+      assertEquals(
+          io.github.laiwf94.keel.replica.Outcome.Applied.class,
+          n1.loop().removeServer("n9").get(5, TimeUnit.SECONDS).getClass());
+
+      // A node held below the cluster's version by --max-feature-version is turned away and stays
+      // out; one of this release joins.
+      c.maxFeatures.put("n2", 1);
+      KeelServer n2 = startJoining(c, "n2", ADMIN, "n1");
+      String answer = joined(c, n2);
+      assertTrue(answer.startsWith("refused: "), answer);
+      assertTrue(answer.contains("and n2 supports versions up to 1"), answer);
+      assertEquals(List.of("n1"), n1.loop().status().config().ids());
+      KeelServer n3 = startJoining(c, "n3", ADMIN, "n1");
+      assertEquals("joined", joined(c, n3));
+      assertEquals(List.of("n1", "n3"), n1.loop().status().config().voterIds());
+      assertEquals(RaftNode.Role.FOLLOWER, n2.loop().status().role());
     }
   }
 

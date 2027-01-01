@@ -423,7 +423,9 @@ public final class KeelServer implements AutoCloseable {
           Join j = c.join().get();
           Optional<SSLContext> trust =
               j.tlsCa().isPresent() ? Optional.of(Tls.trusting(j.tlsCa().get())) : Optional.empty();
-          joiner = Optional.of(new Joiner(j, c.id(), loop, log, trust, peerHints));
+          joiner =
+              Optional.of(
+                  new Joiner(j, c.id(), c.maxFeatureVersion(), loop, log, trust, peerHints));
         } else if (loop.status().config().member(c.id()).isEmpty()) {
           log.warn("not_rejoining", "reason", "this node was removed from the cluster");
         }

@@ -14,7 +14,7 @@
 #   3. Stops the clients: no write may have failed, and every acknowledged write must read back.
 #   4. Produces each failure listed under "When something goes wrong" and checks its message.
 #
-# Needs java 21, curl and git, and ports 7001-7003 and 8081-8083 free. KEEP=1 keeps the scratch
+# Needs java 21, curl and git, and ports 7001-7004 and 8081-8084 free. KEEP=1 keeps the scratch
 # directory. On failure the end of every node's log is printed.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -226,7 +226,30 @@ must_fail_start() {
   printf 'exit %s: %s\n' "$code" "$message"
 }
 
-for port in 7001 7002 7003 8081 8082 8083; do
+# Starts ID, a new server, on RELEASE with --join and ARGS; the cluster must turn it away with
+# MESSAGE, which it logs as join_refused, and leave it out of the members.
+must_refuse_join() {
+  local id=$1 release=$2 message=$3 j=$jar pid
+  shift 3
+  [[ $release == previous ]] && j=$previous_jar
+  java -jar "$j" server --id "$id" --data "data/$id" --peer-bind "$(peer_of "$id")" \
+    --http-bind "$(http_of "$id")" --secret-file secrets/cluster-secret \
+    --join http://127.0.0.1:8081 "$@" >"$work/out.txt" 2>&1 &
+  pid=$!
+  for _ in $(seq 300); do
+    grep -q join_refused "$work/out.txt" && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  grep join_refused "$work/out.txt" | grep -qF -- "$message" ||
+    fail "$id on the $release release was not refused with '$message': $(tail -n 5 "$work/out.txt")"
+  keel members | grep -q "\"id\":\"$id\"" && fail "$id was added: $(keel members)"
+  printf 'join_refused: %s\n' "$message"
+}
+
+for port in 7001 7002 7003 7004 8081 8082 8083 8084; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     fail "port $port is in use"
   fi
@@ -359,6 +382,9 @@ must_fail_start new \
   --secret-file secrets/cluster-secret --join http://127.0.0.1:8081 --max-feature-version 1
 start n3 new
 caught_up n3
+# A server of the previous release may not join once the cluster is past feature version 1.
+must_refuse_join n4 previous \
+  "the cluster is at feature version 2 and n4 supports versions up to 1; start it with a release that supports version 2"
 expect_voters n1 n2 n3
 
 say "PASS: the guide upgraded three nodes, rolled one back and upgraded it again under load; $acked acknowledged writes, $unknown with an unknown outcome, none failed or lost"

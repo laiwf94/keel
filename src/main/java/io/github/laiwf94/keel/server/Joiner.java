@@ -28,7 +28,8 @@ import javax.net.ssl.SSLContext;
  * directory, or one whose node was added as a learner and stopped before it was promoted. A node
  * whose directory holds a configuration without it was removed and stays out. Errors that only time
  * can fix (no leader yet, a node down, another server's change under way) are retried with backoff;
- * a refusal (wrong token, an id that another server holds) stops the joiner and is logged.
+ * a refusal (wrong token, an id that another server holds, a cluster at a feature version above
+ * what this node supports) stops the joiner and is logged.
  */
 final class Joiner implements AutoCloseable {
   /** How long one call may take: longer than any node's own request timeout. */
@@ -40,6 +41,7 @@ final class Joiner implements AutoCloseable {
   static final long MAX_BACKOFF_MS = 5_000;
 
   private final Member self;
+  private final int maxFeatureVersion;
   private final Map<String, String> peerHints;
   private final NodeLoop loop;
   private final Log log;
@@ -51,15 +53,19 @@ final class Joiner implements AutoCloseable {
   /**
    * @param peerHints filled with the peer address of every member the cluster names, for the
    *     transport to dial a peer the node's own configuration does not know yet
+   * @param maxFeatureVersion the highest cluster feature version this node supports, which the
+   *     leader checks against the cluster's before it adds the node
    */
   Joiner(
       KeelServer.Join join,
       String id,
+      int maxFeatureVersion,
       NodeLoop loop,
       Log log,
       Optional<SSLContext> tls,
       Map<String, String> peerHints) {
     this.self = new Member(id, join.peerAddress(), join.clientAddress(), false);
+    this.maxFeatureVersion = maxFeatureVersion;
     this.peerHints = peerHints;
     this.loop = loop;
     this.log = log;
@@ -136,7 +142,8 @@ final class Joiner implements AutoCloseable {
     while (!closed) {
       attempts++;
       try {
-        String body = client.join(self.id(), self.peerAddress(), self.clientAddress());
+        String body =
+            client.join(self.id(), self.peerAddress(), self.clientAddress(), maxFeatureVersion);
         Answer answer = parse(self.id(), body);
         // Until the leader's log reaches it, this node has no configuration to find its peers in,
         // and could not answer the leader's first message without these addresses.

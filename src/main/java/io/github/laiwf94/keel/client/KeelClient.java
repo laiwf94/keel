@@ -423,6 +423,26 @@ public final class KeelClient implements AutoCloseable {
     return text(call("POST", "/v1/join" + q, null, List.of(), 202));
   }
 
+  /**
+   * Like {@link #join(String, String, String)}, for a server that supports cluster feature versions
+   * up to {@code maxFeatureVersion}. The cluster refuses, with a {@link KeelException} of status
+   * 409, a server whose version is below the cluster's; the three-argument form counts as version
+   * 1, a release from before feature versions.
+   */
+  public String join(String id, String peer, String client, int maxFeatureVersion)
+      throws KeelException, InterruptedException {
+    String q =
+        "?id="
+            + encode(id)
+            + "&peer="
+            + encode(peer)
+            + "&client="
+            + encode(client)
+            + "&max_feature_version="
+            + maxFeatureVersion;
+    return text(call("POST", "/v1/join" + q, null, List.of(), 202));
+  }
+
   /** The raw JSON of {@code GET /v1/members} from the current node. */
   public String members() throws KeelException, InterruptedException {
     return text(call("GET", "/v1/members", null, List.of(), 0));
