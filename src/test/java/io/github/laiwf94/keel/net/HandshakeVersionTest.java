@@ -483,6 +483,67 @@ class HandshakeVersionTest {
         "the newest version to the new b");
   }
 
+  @Test
+  void aConnectionMadeWithTheLegacyHelloNegotiatesAgainOnceThePeerCan() throws Exception {
+    List<Message> bIn = new CopyOnWriteArrayList<>();
+    PeerTransport a = transport("a", Versions.SUPPORTED, new CopyOnWriteArrayList<>());
+    a.renegotiateLegacyAfter(Duration.ofMillis(200));
+    // b is stopping for its upgrade: its port still takes connections and closes them unread, as a
+    // node from before negotiation does with the new hello. So a's next dial sends the legacy one.
+    Thread refuser;
+    try (ServerSocket stopping = new ServerSocket(0, 50, LOOPBACK)) {
+      addresses.put("b", new InetSocketAddress(LOOPBACK, stopping.getLocalPort()));
+      refuser =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try (Socket c = stopping.accept()) {
+                      c.getInputStream().read();
+                    } catch (IOException ignored) {
+                      // Closed: the refusal is the point.
+                    }
+                  });
+      a.send(vote("a", "b", 1));
+      refuser.join(Duration.ofSeconds(10));
+    }
+    // b comes back on the new release, and a reaches it with the legacy hello: version 3.
+    transport("b", Versions.SUPPORTED, bIn);
+    deliver(a, "a", "b", bIn);
+    assertEquals(OptionalInt.of(3), a.protocolVersion("b"));
+    // Past the renegotiation delay, the next send offers negotiation and moves to the newest
+    // version.
+    for (int term = 2;
+        !a.protocolVersion("b").equals(OptionalInt.of(Handshake.MAX_VERSION));
+        term++) {
+      assertTrue(term < 500, "a stayed on version " + a.protocolVersion("b") + " to the new b");
+      a.send(vote("a", "b", term));
+      Thread.sleep(20);
+    }
+    bIn.clear();
+    deliver(a, "a", "b", bIn);
+  }
+
+  @Test
+  void aNodeFromBeforeNegotiationKeepsItsLegacyConnectionThroughRenegotiationAttempts()
+      throws Exception {
+    List<Message> oldIn = new CopyOnWriteArrayList<>();
+    PeerTransport upgraded = transport("a", Versions.SUPPORTED, new CopyOnWriteArrayList<>());
+    upgraded.renegotiateLegacyAfter(Duration.ofMillis(50));
+    transport("b", OLD, oldIn);
+    deliver(upgraded, "a", "b", oldIn);
+    long sentBefore = upgraded.sentCount();
+    long droppedBefore = upgraded.droppedCount();
+    // Every send past the delay tries a negotiating connection, which b refuses; the legacy
+    // connection carries every message meanwhile.
+    for (int term = 100; term < 130; term++) {
+      upgraded.send(vote("a", "b", term));
+      Thread.sleep(20);
+    }
+    await(() -> upgraded.sentCount() >= sentBefore + 30, "30 more messages sent");
+    assertEquals(droppedBefore, upgraded.droppedCount(), "no message dropped");
+    assertEquals(OptionalInt.of(3), upgraded.protocolVersion("b"));
+  }
+
   /** Sends AppendEntries replies reporting feature version 2 until one arrives. */
   static Message.AppendResponse deliverReply(
       PeerTransport from, String self, String to, List<Message> inbox) throws InterruptedException {

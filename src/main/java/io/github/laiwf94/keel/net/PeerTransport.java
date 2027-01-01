@@ -84,6 +84,17 @@ public final class PeerTransport implements AutoCloseable {
   private final List<Socket> inboundSockets = new ArrayList<>();
   private final Map<String, Integer> outboundVersions = new ConcurrentHashMap<>();
   private volatile Handshake.Versions versions = Handshake.Versions.SUPPORTED;
+
+  /**
+   * How long a connection made with the legacy hello is used before the dialer offers negotiation
+   * again. A listener that closes a connection on the negotiating hello is not always of a release
+   * from before negotiation: a node that is shutting down, as it is stopped for its upgrade, does
+   * the same. Without a second try the connection to the upgraded node would stay on version 3,
+   * whose AppendEntries replies carry no feature version, for as long as it stays up.
+   */
+  static final Duration LEGACY_RENEGOTIATE = Duration.ofSeconds(5);
+
+  private volatile long legacyRenegotiateNanos = LEGACY_RENEGOTIATE.toNanos();
   private volatile boolean closed;
   private Thread acceptor;
 
@@ -181,6 +192,11 @@ public final class PeerTransport implements AutoCloseable {
   /** Speaks only the protocol versions in {@code v}, to stand in for an older or newer release. */
   void useVersions(Handshake.Versions v) {
     versions = v;
+  }
+
+  /** Sets how long a connection made with the legacy hello is kept before negotiating again. */
+  void renegotiateLegacyAfter(Duration d) {
+    legacyRenegotiateNanos = d.toNanos();
   }
 
   /**
@@ -404,6 +420,9 @@ public final class PeerTransport implements AutoCloseable {
     return mac.doFinal(payload);
   }
 
+  /** An outbound connection whose handshake completed. */
+  private record Connection(Socket socket, FrameWriter writer, Handshake.Session session) {}
+
   /** The outbound side of one peer: a queue and the virtual thread that drains it. */
   private final class Peer {
     final String id;
@@ -419,6 +438,10 @@ public final class PeerTransport implements AutoCloseable {
     // way, so every new connection offers negotiation first and a node that was upgraded meanwhile
     // is not held to the legacy version.
     boolean legacyNext;
+    // When the current connection was made with the legacy hello, or 0 if it negotiated. Once it is
+    // older than legacyRenegotiateNanos, the next send first dials a negotiating connection, and
+    // keeps the legacy one if that is refused.
+    long legacySince;
 
     Peer(String id) {
       this.id = id;
@@ -458,8 +481,68 @@ public final class PeerTransport implements AutoCloseable {
 
     private FrameWriter connection() throws IOException {
       if (writer != null) {
+        if (legacySince != 0 && System.nanoTime() - legacySince >= legacyRenegotiateNanos) {
+          renegotiate();
+        }
         return writer;
       }
+      boolean legacy =
+          (legacyNext && versions.speaksLegacy()) || versions.max() <= Handshake.LEGACY_VERSION;
+      Connection c;
+      try {
+        c = dial(legacy);
+      } catch (Handshake.Refused e) {
+        legacyNext = !legacy && versions.speaksLegacy();
+        throw e;
+      } catch (IOException | RuntimeException e) {
+        legacyNext = false;
+        throw e;
+      }
+      legacyNext = false;
+      use(c, legacy);
+      return writer;
+    }
+
+    /**
+     * Dials a negotiating connection beside the current legacy one and moves to it if the peer
+     * takes it. A peer of a release from before negotiation refuses it, and the legacy connection
+     * carries on untouched, so nothing queued is lost either way.
+     */
+    private void renegotiate() {
+      if (!versions.speaksLegacy() || versions.max() <= Handshake.LEGACY_VERSION) {
+        legacySince = 0;
+        return;
+      }
+      Connection c;
+      try {
+        c = dial(false);
+      } catch (IOException | RuntimeException e) {
+        legacySince = System.nanoTime();
+        return;
+      }
+      Socket old = socket;
+      use(c, false);
+      if (old != null) {
+        closeQuietly(old);
+      }
+    }
+
+    private void use(Connection c, boolean legacy) {
+      countSecret(c.session());
+      outboundVersions.put(id, c.session().version());
+      version = layout(c.session().version());
+      socket = c.socket();
+      writer = c.writer();
+      legacySince = legacy && c.session().version() <= Handshake.LEGACY_VERSION ? nanoNow() : 0;
+    }
+
+    private static long nanoNow() {
+      long t = System.nanoTime();
+      // 0 means a negotiated connection.
+      return t == 0 ? 1 : t;
+    }
+
+    private Connection dial(boolean legacy) throws IOException {
       InetSocketAddress addr =
           resolver.apply(id).orElseThrow(() -> new IOException("no address for " + id));
       Socket s = new Socket();
@@ -476,26 +559,10 @@ public final class PeerTransport implements AutoCloseable {
         DataInputStream in = new DataInputStream(stream.getInputStream());
         DataOutputStream out =
             new DataOutputStream(new BufferedOutputStream(stream.getOutputStream(), 65536));
-        Handshake.Versions v = versions;
-        boolean legacy = (legacyNext && v.speaksLegacy()) || v.max() <= Handshake.LEGACY_VERSION;
-        Handshake.Session session;
-        try {
-          session =
-              Handshake.dial(in, out, clusterId, selfId, id, secrets, v, legacy, Handshake.nonce());
-        } catch (Handshake.Refused e) {
-          legacyNext = !legacy && v.speaksLegacy();
-          throw e;
-        } catch (IOException | RuntimeException e) {
-          legacyNext = false;
-          throw e;
-        }
-        legacyNext = false;
-        countSecret(session);
-        outboundVersions.put(id, session.version());
-        version = layout(session.version());
-        socket = s;
-        writer = new FrameWriter(out, session.key());
-        return writer;
+        Handshake.Session session =
+            Handshake.dial(
+                in, out, clusterId, selfId, id, secrets, versions, legacy, Handshake.nonce());
+        return new Connection(s, new FrameWriter(out, session.key()), session);
       } catch (IOException | RuntimeException e) {
         closeQuietly(s);
         throw e;
@@ -504,6 +571,7 @@ public final class PeerTransport implements AutoCloseable {
 
     private void disconnect() {
       writer = null;
+      legacySince = 0;
       outboundVersions.remove(id);
       if (socket != null) {
         closeQuietly(socket);
