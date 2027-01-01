@@ -145,6 +145,9 @@ public final class NodeLoop implements AutoCloseable {
   private final Replica replica;
   private final StateMachine machine;
   private final Settings settings;
+  // The longest election timeout: how long an election under way at a transfer's deadline gets to
+  // make its winner known before the transfer is reported as failed.
+  private final long electionGraceNanos;
   private final Log log;
   private final Runnable onFatal;
   private final BlockingQueue<Runnable> inbox;
@@ -205,6 +208,8 @@ public final class NodeLoop implements AutoCloseable {
     this.id = id;
     this.machine = machine;
     this.settings = settings;
+    this.electionGraceNanos =
+        TimeUnit.MILLISECONDS.toNanos(2L * raftOptions.electionTicks() * settings.tickMs());
     this.log = log;
     this.onFatal = onFatal;
     this.inbox = new ArrayBlockingQueue<>(settings.inboxCapacity());
@@ -701,10 +706,12 @@ public final class NodeLoop implements AutoCloseable {
         o =
             new TransferOutcome.Failed(
                 "the target did not catch up within an election timeout; " + id + " still leads");
-      } else if (now - w.deadlineNanos() >= 0) {
+      } else if (now - w.deadlineNanos() >= 0
+          && !(electionUnderWay(node, w) && now - w.deadlineNanos() < electionGraceNanos)) {
         // Once TimeoutNow has gone out, a target slowed down by its disk or a pause can still start
         // and win its election after this leader has given up and taken proposals again, so the
-        // outcome waits for the deadline rather than reporting a failure that may not be one.
+        // outcome waits for the deadline rather than reporting a failure that may not be one. An
+        // election that is under way at the deadline gets one more election timeout to finish.
         o =
             new TransferOutcome.Failed(
                 !stillLeads
@@ -719,6 +726,14 @@ public final class NodeLoop implements AutoCloseable {
         w.future().complete(o);
       }
     }
+  }
+
+  /**
+   * Whether this node has stepped down for a later term than the transfer's and knows no leader
+   * yet: an election, most likely the one TimeoutNow started, is under way.
+   */
+  private static boolean electionUnderWay(RaftNode node, TransferWatch w) {
+    return node.role() != RaftNode.Role.LEADER && node.term() > w.term() && node.leader().isEmpty();
   }
 
   private void failTransfers() {

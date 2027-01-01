@@ -506,6 +506,41 @@ class NodeLoopTest {
         o.toString());
   }
 
+  /**
+   * The old leader votes for the target and then stalls in the fsync of its vote until after the
+   * transfer's deadline, so the target's win reaches it late. The election was under way at the
+   * deadline, so it gets one more election timeout, and the transfer is reported as done.
+   */
+  @Test
+  void anElectionUnderWayAtTheDeadlineStillReportsTheNewLeader() throws Exception {
+    Map<String, StallingStorage> disks = new java.util.HashMap<>();
+    for (int i = 1; i <= 3; i++) {
+      StallingStorage d = new StallingStorage();
+      disks.put("n" + i, d);
+      loop("n" + i, config(3), d, () -> {});
+    }
+    await(() -> leader() != null);
+    NodeLoop old = leader();
+    String oldId = old.status().id();
+    long term = old.status().term();
+    assertInstanceOf(Outcome.Applied.class, old.propose(put("k", "v1")).get(5, TimeUnit.SECONDS));
+    String target = oldId.equals("n1") ? "n2" : "n1";
+    for (NodeLoop l : loops) {
+      await(() -> l.status().appliedIndex() >= old.status().commitIndex());
+    }
+    // The old leader's next write to disk is the vote it casts for the target.
+    disks.get(oldId).stallMs = 80;
+    var transfer = old.transferLeadership(Optional.of(target), Duration.ofMillis(60));
+    assertTrue(disks.get(oldId).stalled.await(5, TimeUnit.SECONDS), "the old leader never voted");
+    // While it is stalled the target wins with the third node's vote, and the old leader hears
+    // nothing of it until after the deadline.
+    cut.add(oldId);
+    Thread.sleep(85);
+    cut.remove(oldId);
+    assertEquals(
+        new TransferOutcome.Transferred(target, term + 1), transfer.get(5, TimeUnit.SECONDS));
+  }
+
   @Test
   void ticksSinceCountsWholeTickPeriods() {
     assertEquals(0, NodeLoop.ticksSince(100, 109, 10));
