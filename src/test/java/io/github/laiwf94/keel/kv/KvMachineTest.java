@@ -930,4 +930,24 @@ class KvMachineTest {
     assertThrows(CodecException.class, () -> restore(fromOld, zero.toByteArray()));
     assertArrayEquals(before, bytes(fromOld));
   }
+
+  @Test
+  void aRestoredMachineExpiresTheSameSessionsAsTheOneItCameFrom() {
+    KvMachine m = new KvMachine(1_000, 100);
+    long b = apply(m, 1, Command.register(0)).version();
+    apply(m, 2, Command.put(200, b, 1, "k", b("x"), -1));
+    // c is used more recently than b and has no stored results.
+    long c = apply(m, 3, Command.register(300)).version();
+    KvMachine copy = new KvMachine(1_000, 100);
+    restore(copy, bytes(m));
+    assertArrayEquals(bytes(m), bytes(copy));
+    // At 1250 b has been idle for 1050 ms and expires on both; c, idle for 950, is kept.
+    Command late = Command.put(1250, b, 2, "k", b("y"), -1);
+    assertEquals(new Result(Result.Status.SESSION_EXPIRED, 0), apply(m, 4, late));
+    assertEquals(new Result(Result.Status.SESSION_EXPIRED, 0), apply(copy, 4, late));
+    assertEquals(1, m.sessionCount());
+    assertEquals(1, copy.sessionCount());
+    assertEquals(
+        new Result(Result.Status.OK, 5), apply(copy, 5, Command.put(1250, c, 1, "k", b("z"), -1)));
+  }
 }

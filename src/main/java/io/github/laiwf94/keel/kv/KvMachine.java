@@ -690,7 +690,10 @@ public final class KvMachine implements StateMachine {
       byte[] value = r.readBytes(Command.MAX_VALUE_BYTES);
       newData.put(key, new Value(value, r.readNonNegativeLong()));
     }
-    LinkedHashMap<Long, Session> newSessions = new LinkedHashMap<>(16, 0.75f, true);
+    // In insertion order, not access order: the lookups of the results section below must not
+    // move a session, or the restored table would expire and evict sessions in another order than
+    // the one the snapshot came from.
+    LinkedHashMap<Long, Session> newSessions = new LinkedHashMap<>();
     int m = r.readCount(maxSessions);
     for (int i = 0; i < m; i++) {
       long id = r.readNonNegativeLong();
