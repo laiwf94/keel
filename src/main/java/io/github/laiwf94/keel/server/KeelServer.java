@@ -12,6 +12,7 @@ import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.raft.Member;
 import io.github.laiwf94.keel.raft.RaftNode;
 import io.github.laiwf94.keel.raft.RaftOptions;
+import io.github.laiwf94.keel.storage.DataFiles;
 import io.github.laiwf94.keel.storage.DiskWatermark;
 import io.github.laiwf94.keel.storage.FileStorage;
 import io.github.laiwf94.keel.storage.StorageException;
@@ -135,6 +136,7 @@ public final class KeelServer implements AutoCloseable {
   }
 
   private final FileStorage storage;
+  private final DataFiles values;
   private final PeerTransport transport;
   private final NodeLoop loop;
   private final HttpApi http;
@@ -146,6 +148,12 @@ public final class KeelServer implements AutoCloseable {
   private final Duration handoffTimeout;
   private boolean closed;
 
+  /**
+   * The directory under the data directory that holds the state machine's values, in data files
+   * that are rebuilt from the snapshot and the log on every start.
+   */
+  static final String VALUES_DIR = "values";
+
   /** How often a leader checks for keys whose TTL has run out. */
   static final Duration TTL_SWEEP_INTERVAL = Duration.ofMillis(100);
 
@@ -154,6 +162,7 @@ public final class KeelServer implements AutoCloseable {
 
   private KeelServer(
       FileStorage storage,
+      DataFiles values,
       PeerTransport transport,
       NodeLoop loop,
       HttpApi http,
@@ -164,6 +173,7 @@ public final class KeelServer implements AutoCloseable {
       Log log,
       Duration handoffTimeout) {
     this.storage = storage;
+    this.values = values;
     this.transport = transport;
     this.loop = loop;
     this.http = http;
@@ -269,6 +279,21 @@ public final class KeelServer implements AutoCloseable {
         () -> diskSpace(volume, false, log));
   }
 
+  private static void dataFileMetrics(Metrics metrics, DataFiles values) {
+    metrics.gauge(
+        "keel_storage_data_files",
+        "Data files holding the state machine's values.",
+        values::fileCount);
+    metrics.gauge(
+        "keel_storage_data_file_bytes",
+        "Bytes in the data files, live and dead.",
+        values::diskBytes);
+    metrics.gauge(
+        "keel_storage_data_live_bytes",
+        "Bytes of the records in the data files that hold current values.",
+        values::liveBytes);
+  }
+
   private static double diskSpace(FileStore volume, boolean usable, Log log) {
     try {
       return usable ? volume.getUsableSpace() : volume.getTotalSpace();
@@ -326,6 +351,16 @@ public final class KeelServer implements AutoCloseable {
       throw e;
     }
     storageMetrics(metrics, storage, c.dataDir(), log);
+    DataFiles values;
+    try {
+      values =
+          DataFiles.open(
+              c.dataDir().resolve(VALUES_DIR), DataFiles.Options.DEFAULTS, KvMachine.KEY_ORDER);
+    } catch (RuntimeException e) {
+      storage.close();
+      throw e;
+    }
+    dataFileMetrics(metrics, values);
     AtomicReference<NodeLoop> loopRef = new AtomicReference<>();
     // Peer addresses a joining node learns from the cluster before its log holds a configuration.
     Map<String, String> peerHints = new ConcurrentHashMap<>();
@@ -376,7 +411,8 @@ public final class KeelServer implements AutoCloseable {
               c.sessionTimeoutMs(),
               c.maxSessions(),
               new WatchHub(c.watches().historyChanges(), c.watches().historyBytes()),
-              c.maxFeatureVersion());
+              c.maxFeatureVersion(),
+              values);
       loop =
           new NodeLoop(
               c.id(),
@@ -453,6 +489,7 @@ public final class KeelServer implements AutoCloseable {
           cluster);
       return new KeelServer(
           storage,
+          values,
           transport,
           loop,
           http,
@@ -469,6 +506,7 @@ public final class KeelServer implements AutoCloseable {
       if (transport != null) {
         transport.close();
       }
+      values.close();
       storage.close();
       throw e;
     }
@@ -558,6 +596,7 @@ public final class KeelServer implements AutoCloseable {
     http.close();
     transport.close();
     loop.close();
+    values.close();
     storage.close();
   }
 

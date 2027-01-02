@@ -5,6 +5,7 @@ import io.github.laiwf94.keel.codec.CodecException;
 import io.github.laiwf94.keel.codec.StreamReader;
 import io.github.laiwf94.keel.raft.Feature;
 import io.github.laiwf94.keel.replica.StateMachine;
+import io.github.laiwf94.keel.storage.DataFiles;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -18,7 +19,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
@@ -76,6 +76,16 @@ public final class KvMachine implements StateMachine {
     /** The stored bytes. Callers must not modify them. */
     public byte[] bytes() {
       return bytes;
+    }
+
+    /** The length of the stored bytes, without reading them. */
+    int length() {
+      return bytes.length;
+    }
+
+    /** A value in the heap, with a deadline unless {@code expiresAt} is 0. */
+    static Value of(byte[] bytes, long version, long expiresAt) {
+      return expiresAt == 0 ? new Value(bytes, version) : new Expiring(bytes, version, expiresAt);
     }
 
     public long version() {
@@ -242,7 +252,7 @@ public final class KvMachine implements StateMachine {
 
   private final long sessionTimeoutMs;
   private final int maxSessions;
-  private final TreeMap<String, Value> data = new TreeMap<>(KEY_ORDER);
+  private final KvStore data;
   // One entry for every stored key with a TTL, including keys whose deadline has passed and that
   // an EXPIRE has not removed yet.
   private final TreeSet<Deadline> deadlines = new TreeSet<>(DEADLINE_ORDER);
@@ -273,6 +283,30 @@ public final class KvMachine implements StateMachine {
    */
   public KvMachine(
       long sessionTimeoutMs, int maxSessions, WatchHub watches, int maxFeatureVersion) {
+    this(sessionTimeoutMs, maxSessions, watches, maxFeatureVersion, new KvStore.Heap());
+  }
+
+  /**
+   * A machine as {@link #KvMachine(long, int, WatchHub, int)} makes, that keeps its values in
+   * {@code values} instead of the heap: the heap holds each key and a slot saying where its value
+   * is. The machine writes to {@code values} and reads from it on the thread that applies entries;
+   * it does not close it.
+   */
+  public KvMachine(
+      long sessionTimeoutMs,
+      int maxSessions,
+      WatchHub watches,
+      int maxFeatureVersion,
+      DataFiles values) {
+    this(sessionTimeoutMs, maxSessions, watches, maxFeatureVersion, new KvStore.Disk(values));
+  }
+
+  private KvMachine(
+      long sessionTimeoutMs,
+      int maxSessions,
+      WatchHub watches,
+      int maxFeatureVersion,
+      KvStore data) {
     if (sessionTimeoutMs < 1 || maxSessions < 1) {
       throw new IllegalArgumentException("session limits must be positive");
     }
@@ -280,6 +314,7 @@ public final class KvMachine implements StateMachine {
     this.maxSessions = maxSessions;
     this.watches = Objects.requireNonNull(watches, "watches");
     this.maxFeatureVersion = Feature.validate(maxFeatureVersion);
+    this.data = data;
   }
 
   /** The cluster's feature version as of the last entry applied. */
@@ -419,7 +454,7 @@ public final class KvMachine implements StateMachine {
       deadlines.remove(new Deadline(stored.expiresAt(), c.key()));
     }
     if (c.op() == Command.Op.DELETE) {
-      if (data.remove(c.key()) != null) {
+      if (data.remove(c.key())) {
         changed(c.key(), null);
       }
       return new Result(Result.Status.OK, currentVersion);
@@ -429,10 +464,10 @@ public final class KvMachine implements StateMachine {
       // clock + ttl cannot overflow: the clock is a leader's wall-clock time in milliseconds and
       // the TTL at most ten years.
       long at = clock + c.ttlMs();
-      data.put(c.key(), new Expiring(c.value(), index, at));
+      data.put(c.key(), c.value(), index, at);
       deadlines.add(new Deadline(at, c.key()));
     } else {
-      data.put(c.key(), new Value(c.value(), index));
+      data.put(c.key(), c.value(), index, 0);
     }
     return new Result(Result.Status.OK, index);
   }
@@ -463,10 +498,10 @@ public final class KvMachine implements StateMachine {
       changed(m.key(), m.value());
       if (m.ttlMs() > 0) {
         long at = clock + m.ttlMs();
-        data.put(m.key(), new Expiring(m.value(), index, at));
+        data.put(m.key(), m.value(), index, at);
         deadlines.add(new Deadline(at, m.key()));
       } else {
-        data.put(m.key(), new Value(m.value(), index));
+        data.put(m.key(), m.value(), index, 0);
       }
     }
     return new Result(Result.Status.OK, index);
@@ -510,9 +545,13 @@ public final class KvMachine implements StateMachine {
     }
   }
 
-  /** The key's value, unless it is absent or has expired by the replicated clock. */
+  /**
+   * The key's value, unless it is absent or has expired by the replicated clock. Its bytes are in
+   * memory, so it may be read on any thread.
+   */
   public Optional<Value> get(String key) {
-    return Optional.ofNullable(live(data.get(key)));
+    Value v = live(data.get(key));
+    return v == null ? Optional.empty() : Optional.of(data.load(v));
   }
 
   /** Keys held in memory, including expired keys that no {@code EXPIRE} has removed yet. */
@@ -542,9 +581,10 @@ public final class KvMachine implements StateMachine {
    * Reads the keys in {@code range} in order, starting after {@code after} if given, up to {@code
    * limit} entries. A page also stops before an entry that would take the key and value bytes past
    * {@code maxBytes}, unless it is the first, so one page never holds more than one large value
-   * beyond the budget. With {@code keysOnly}, values do not count against the budget. Entries share
-   * the stored values; nothing is copied, so a page costs a few references per key. Expired keys
-   * that are still held in memory are skipped.
+   * beyond the budget. With {@code keysOnly}, values do not count against the budget. With values
+   * in the heap, entries share the stored values, so a page costs a few references per key; with
+   * values in data files, each entry's value is read into memory. Expired keys that are still held
+   * are skipped.
    */
   public Page scan(
       Range range, Optional<String> after, int limit, long maxBytes, boolean keysOnly) {
@@ -555,9 +595,9 @@ public final class KvMachine implements StateMachine {
         KEY_ORDER.compare(range.prefix(), range.start()) > 0 ? range.prefix() : range.start();
     Iterator<Map.Entry<String, Value>> it;
     if (after.isPresent() && KEY_ORDER.compare(after.get(), from) >= 0) {
-      it = data.tailMap(after.get(), false).entrySet().iterator();
+      it = data.from(after.get(), false);
     } else {
-      it = data.tailMap(from, true).entrySet().iterator();
+      it = data.from(from, true);
     }
     List<Entry> out = new ArrayList<>(Math.min(limit, 256));
     long bytes = 0;
@@ -569,11 +609,11 @@ public final class KvMachine implements StateMachine {
       if (live(e.getValue()) == null) {
         continue;
       }
-      long size = (long) e.getKey().length() + (keysOnly ? 0 : e.getValue().bytes().length);
+      long size = (long) e.getKey().length() + (keysOnly ? 0 : e.getValue().length());
       if (out.size() == limit || (!out.isEmpty() && bytes + size > maxBytes)) {
         return new Page(out, true);
       }
-      out.add(new Entry(e.getKey(), e.getValue()));
+      out.add(new Entry(e.getKey(), data.load(e.getValue())));
       bytes += size;
     }
     return new Page(out, false);
@@ -622,7 +662,8 @@ public final class KvMachine implements StateMachine {
     ByteWriter w = new ByteWriter(FLUSH + 1024);
     w.writeLong(clock);
     w.writeInt(data.size());
-    for (Map.Entry<String, Value> e : data.entrySet()) {
+    for (Iterator<Map.Entry<String, Value>> it = data.from("", true); it.hasNext(); ) {
+      Map.Entry<String, Value> e = it.next();
       w.writeString(e.getKey()).writeBytes(e.getValue().bytes()).writeLong(e.getValue().version());
       if (w.size() >= FLUSH) {
         w.drainTo(out);
@@ -681,14 +722,22 @@ public final class KvMachine implements StateMachine {
    */
   @Override
   public void restore(InputStream in) throws IOException {
+    KvStore.Rebuild newData = data.rebuild();
+    try {
+      restore(in, newData);
+    } finally {
+      newData.abort();
+    }
+  }
+
+  private void restore(InputStream in, KvStore.Rebuild newData) throws IOException {
     StreamReader r = new StreamReader(in);
     long newClock = r.readNonNegativeLong();
-    TreeMap<String, Value> newData = new TreeMap<>(KEY_ORDER);
     int n = r.readCount(MAX_SNAPSHOT_KEYS);
     for (int i = 0; i < n; i++) {
       String key = r.readString(Command.MAX_KEY_BYTES);
       byte[] value = r.readBytes(Command.MAX_VALUE_BYTES);
-      newData.put(key, new Value(value, r.readNonNegativeLong()));
+      newData.put(key, value, r.readNonNegativeLong());
     }
     // In insertion order, not access order: the lookups of the results section below must not
     // move a session, or the restored table would expire and evict sessions in another order than
@@ -721,7 +770,7 @@ public final class KvMachine implements StateMachine {
         if (v == null || v.expiresAt() != 0) {
           throw new CodecException("deadline for a missing or repeated key");
         }
-        newData.put(key, new Expiring(v.bytes(), v.version(), at));
+        newData.expire(key, at);
         newDeadlines.add(new Deadline(at, key));
       }
     }
@@ -757,8 +806,7 @@ public final class KvMachine implements StateMachine {
     watches.forget();
     featureVersion = newFeatureVersion;
     clock = newClock;
-    data.clear();
-    data.putAll(newData);
+    newData.commit();
     sessions.clear();
     sessions.putAll(newSessions);
     deadlines.clear();

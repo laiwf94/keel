@@ -201,6 +201,10 @@ class MetricsDashboardTest {
       for (Scrape s : List.of(l, r, g)) {
         assertTrue(s.get("keel_storage_log_segments") >= 1);
         assertTrue(s.get("keel_storage_log_bytes") > 0);
+        // Every node holds the values it applied in its data files.
+        assertTrue(s.get("keel_storage_data_files") >= 1);
+        assertTrue(s.get("keel_storage_data_live_bytes") > 0);
+        assertTrue(s.get("keel_storage_data_file_bytes") >= s.get("keel_storage_data_live_bytes"));
         assertTrue(s.get("keel_storage_fsyncs_total") > 0);
         assertTrue(s.get("keel_storage_sync_seconds_count") > 0);
         assertTrue(s.get("keel_storage_disk_free_bytes") > 0);
