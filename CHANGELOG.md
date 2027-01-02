@@ -4,6 +4,21 @@ All notable changes to keel. Dates are when the work landed on main.
 
 ## Unreleased
 
+### Week 8 (2026-12-21 to 2026-12-27, finished 2027-01-02): versioned wire and disk formats with a rolling upgrade drill
+
+Added
+- The peer handshake negotiates a protocol version: the dialer offers the range it speaks and the listener picks the highest version both speak, inside the transcript both proofs cover. A node still talks to a node of the previous release (version 3) through its legacy hello, and `keel_peer_protocol_version` shows the version of each peer connection. Golden files pin both hellos and every message in every version, and `MessageCodecTest` fails when a message has none.
+- The `state` file has a format version like log segments and snapshots. A node upgrades older files on open with an atomic replacement, never writes an older format, and refuses a newer one with a message naming the file and both versions. `DiskFormatTest` checks golden files of every disk file in every version.
+- A cluster feature version gates anything new in the log or a snapshot. The leader raises it through the log once every voter and learner reports support, and never lowers it. `--max-feature-version` holds the cluster back so a rollback stays possible. A node too old for the cluster's version stops with a message, and the leader refuses its join.
+- `scripts/upgrade-drill.sh` upgrades a loaded three-node cluster of the previous release one node at a time. On the way it rolls one node back to the previous release and forward again. No write may fail or be lost.
+- `MixedVersionLinearizabilityTest` (`./gradlew upgradeTest`) runs nodes of both releases as separate JVMs under five clients, with leadership going both ways, a killed old leader and upgrades in place. The whole history must pass the linearizability checker.
+- docs/UPGRADES.md covers the compatibility rules, what can be undone at each step, and the upgrade procedure with a rollback. `scripts/upgrade-guide-test.sh` runs every command in it against a loaded cluster of the previous release in CI.
+
+Fixed
+- A node of the previous release could join a cluster already at feature version 2 (#102).
+- A connection that fell back to the legacy hello while its peer was stopping for an upgrade stayed on protocol version 3, which held back the raise of the feature version (#103).
+- A leadership transfer was reported as failed when the target won just after the deadline (#104).
+
 ### Week 7 (2026-12-14 to 2026-12-20, finished 2026-12-28): metrics, request tracing, per-client rate limits, readiness and disk watermarks
 
 Added

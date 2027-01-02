@@ -12,10 +12,16 @@
 #      mixed: it must upgrade the state file on open, catch up, and speak protocol version 3 to
 #      both old peers. Leadership then moves to n3, so the new release leads old followers, and
 #      the cluster feature version must stay at 1 while any node is old.
-#   4. Upgrades n2, then moves leadership away from n1 and upgrades it. Once every node runs this
-#      release, connections between them must negotiate the newest protocol version and the
-#      leader must raise the cluster feature version to this release's.
-#   5. Stops the clients. No write may have failed, every acknowledged write must read back with
+#   4. Upgrades n2, so n2 and n3 speak the newest protocol version to each other and 3 to n1.
+#   5. Rolls n3 back to the previous release, as docs/UPGRADES.md describes: leadership moves to
+#      n2, n3 is removed and stopped, the previous release must refuse its upgraded directory in
+#      place and leave it as it was, and n3 joins again empty on the previous release. It must
+#      catch up and become a voter, speak protocol version 3 to n2, and then lead n1 and n2 while
+#      the feature version stays at 1. Then n3 is upgraded again in place.
+#   6. Moves leadership away from n1 and upgrades it. Once every node runs this release,
+#      connections between them must negotiate the newest protocol version and the leader must
+#      raise the cluster feature version to this release's.
+#   7. Stops the clients. No write may have failed, every acknowledged write must read back with
 #      its value, and every node must hold the same keys.
 #
 # Needs java 21, curl and git, and ports 7201-7203 and 8281-8283 free. KEEP=1 keeps the scratch
@@ -101,7 +107,7 @@ stop() {
 }
 
 leader() {
-  local s
+  local s id
   for id in n1 n2 n3; do
     s=$(status_of "$id" 2>/dev/null) || continue
     if grep -q '"role":"leader"' <<<"$s"; then
@@ -179,6 +185,55 @@ protocol() {
 
 feature_version() { num feature_version "$(status_of "$1")"; }
 
+# expect_voters ID...: the members are exactly these ids, all voters.
+expect_voters() {
+  local m="" want=$# id
+  for _ in $(seq 120); do
+    m=$(keel members 2>/dev/null) || true
+    if [[ $(grep -o '"voter":true' <<<"$m" | wc -l) -eq $want &&
+      $(grep -o '"id":' <<<"$m" | wc -l) -eq $want ]]; then
+      for id in "$@"; do grep -q "\"id\":\"$id\"" <<<"$m" || continue 2; done
+      echo "members: $* (all voters)"
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "the members are not $*, all voters: $m"
+}
+
+# Rolls a node back to the previous release the only way docs/UPGRADES.md allows: remove it, check
+# that the previous release refuses its directory in place without touching it, delete the
+# directory and join the node again empty on the previous release.
+roll_back() {
+  local id=$1 code=0 o others=()
+  say "rolling $id back to the previous release"
+  for o in n1 n2 n3; do [[ $o == "$id" ]] || others+=("$o"); done
+  [[ $(leader || true) == "$id" ]] && fail "$id leads; hand leadership away before rolling it back"
+  keel members remove "$id" >/dev/null || fail "keel members remove $id failed"
+  expect_voters "${others[@]}"
+  stop "$id"
+  progress
+  cp -r "data/$id" "data/$id.upgraded"
+  # shellcheck disable=SC2086 # the mode is two words at most, neither with a space
+  timeout 60 java -jar "$previous_jar" server --id "$id" --data "data/$id" \
+    --peer-bind "$(peer_of "$id")" --http-bind "$(http_of "$id")" \
+    --secret-file secrets/cluster-secret ${modes[$id]} >in-place.txt 2>&1 || code=$?
+  [[ $code != 0 && $code != 124 ]] ||
+    fail "the previous release on $id's upgraded directory exited $code: $(tail -n 5 in-place.txt)"
+  grep -qF "data/$id/state is truncated" in-place.txt ||
+    fail "the previous release did not refuse $id's directory: $(tail -n 5 in-place.txt)"
+  diff -r "data/$id" "data/$id.upgraded" >/dev/null ||
+    fail "the refused start changed $id's directory"
+  echo "the previous release refuses $id's upgraded directory in place (exit $code) and leaves it as it was"
+  rm -rf "data/$id" "data/$id.upgraded"
+  start "$id" previous
+  expect_voters n1 n2 n3
+  caught_up "$id"
+  head -c 4 "data/$id/state" | grep -q KSTA && fail "$id wrote a versioned state file on the previous release"
+  status_of "$id" | grep -q '"feature_version"' && fail "$id is not on the previous release"
+  progress
+}
+
 # Upgrades one node: stop it, start this release on its data directory, check that the state file
 # was upgraded on open, and wait for it to catch up and for writes to go on.
 upgrade() {
@@ -250,7 +305,25 @@ protocol n3 5 n2
 protocol n3 3 n1
 [[ $(feature_version n3) == 1 ]] || fail "feature version raised while n1 is old"
 
+# n3, the first node upgraded and the leader, goes back to the previous release and forward again.
 transfer_to n2
+roll_back n3
+protocol n2 3 n3
+protocol n2 3 n1
+[[ $(feature_version n2) == 1 ]] || fail "feature version $(feature_version n2) after the rollback"
+transfer_to n3
+say "n3, rolled back to the previous release, leads old n1 and new n2"
+progress
+sleep 1.6
+[[ $(feature_version n2) == 1 ]] || fail "feature version raised under a leader of the previous release"
+echo "the cluster stays at feature version 1 under the rolled-back leader"
+transfer_to n2
+upgrade n3
+protocol n2 5 n3
+protocol n2 3 n1
+[[ $(feature_version n3) == 1 ]] || fail "feature version raised while n1 is old"
+
+[[ $(leader || true) == n1 ]] && transfer_to n2
 upgrade n1
 say "every node on this release"
 l=$(leader)
@@ -291,4 +364,4 @@ done
 [[ ${keys[0]} -ge $acked && ${keys[0]} -le $((acked + unknown)) ]] ||
   fail "${keys[0]} keys for $acked acknowledged and $unknown unknown writes"
 
-say "PASS: upgraded three nodes one at a time under load; $acked acknowledged writes, $unknown with an unknown outcome, none failed or lost, ${keys[0]} keys on every node"
+say "PASS: upgraded three nodes one at a time under load and rolled one back and forward again; $acked acknowledged writes, $unknown with an unknown outcome, none failed or lost, ${keys[0]} keys on every node"

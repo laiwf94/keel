@@ -235,7 +235,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       # A three-node cluster of the previous release is upgraded to this one node by node while
       # four clients write: mixed-version replication both ways, the state file upgraded on open,
-      # the feature version held at 1 until the last old node is gone, and no write failed or lost.
+      # one node rolled back to the previous release by rejoining it empty and upgraded again, the
+      # feature version held at 1 until the last old node is gone, and no write failed or lost.
       - name: Rolling upgrade from the previous release under load
         run: scripts/upgrade-drill.sh
       # Five clients against a cluster of separate JVMs: two previous-release nodes and one new,
